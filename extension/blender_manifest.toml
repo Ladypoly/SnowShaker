@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "snow_shaker"
-version = "1.4.0"
+version = "1.4.1"
 name = "Snow Shaker"
 tagline = "Sprinkle, shovel, and bake snow into UV-unwrapped meshes"
 maintainer = "Snow Shaker contributors"

@@ -7,14 +7,14 @@ from time import perf_counter
 
 import bpy
 import gpu
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty
 from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
-from gpu_extras.presets import draw_circle_2d
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-from . import snow, surface
+from . import interaction, snow, surface
 from .fall import Snowfall
 
 SNOW_SLOPE = radians(74)
@@ -231,26 +231,30 @@ class SnowBrush:
 
     def invoke(self, context, event):
         self._area = context.area
-        self._region = next(region for region in context.area.regions if region.type == 'WINDOW')
-        self._view = context.space_data.region_3d
+        self._region = context.region if context.region and context.region.type == 'WINDOW' else next(
+            region for region in context.area.regions if region.type == 'WINDOW')
+        self._view = context.region_data or context.space_data.region_3d
         self._workspace = context.workspace
+        self._mode = interaction.active_mode(context)
         self._stamps = []
         self._last = None
         self._painting = False
-        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-            if not self.begin(context, event):
-                return {'CANCELLED'}
+        start = self._mode.stroke_start if self._mode is not None else None
+        if start is None and event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            start = (event.mouse_x, event.mouse_y)
+        if start is not None and not self.begin(context, *start):
+            return {'CANCELLED'}
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
-    def begin(self, context, event):
+    def begin(self, context, mouse_x, mouse_y):
         try:
             with wait_cursor(context.window):
                 self.prepare(context)
-            self._cursor = self.pick(event)
+            coords = self.mouse_position(mouse_x, mouse_y)
+            self._cursor = self.pick(coords)
             if self._cursor is None:
                 raise snow.ShakerError("Start the stroke over " + self.target)
-            coords = self.mouse_position(event)
             size = context.scene.snow_shaker.brush_radius
             edge = view3d_utils.region_2d_to_location_3d(
                 self._region, self._view, (coords[0] + size, coords[1]), self._matrix @ self._cursor)
@@ -261,18 +265,17 @@ class SnowBrush:
             return False
         self._painting = True
         self.paint()
-        self._workspace.status_text_set("Release to apply   •   Esc to cancel")
+        self._workspace.status_text_set("Release to apply   •   Enter Apply and turn off   •   Esc Cancel and turn off")
         self._area.tag_redraw()
         return True
 
     def start_stroke(self, context):
         pass
 
-    def mouse_position(self, event):
-        return event.mouse_x - self._region.x, event.mouse_y - self._region.y
+    def mouse_position(self, x, y):
+        return x - self._region.x, y - self._region.y
 
-    def pick(self, event):
-        coords = self.mouse_position(event)
+    def pick(self, coords):
         if not (0 <= coords[0] < self._region.width and 0 <= coords[1] < self._region.height):
             return None
         origin = view3d_utils.region_2d_to_origin_3d(self._region, self._view, coords)
@@ -301,7 +304,11 @@ class SnowBrush:
         self._last = location
 
     def cancel(self, context):
-        self._workspace.status_text_set(None)
+        mode = interaction.active_mode(context)
+        if mode is None:
+            self._workspace.status_text_set(None)
+        else:
+            mode.show_status()
         self._area.tag_redraw()
 
     def release(self, context):
@@ -319,14 +326,26 @@ class SnowBrush:
         return {'FINISHED'}
 
     def modal(self, context, event):
-        if context.area != self._area or context.mode != 'OBJECT' or event.type in {'ESC', 'RIGHTMOUSE'}:
+        if context.area != self._area or context.mode != 'OBJECT':
+            self.cancel(context)
+            return {'CANCELLED'}
+        mode = interaction.active_mode(context)
+        if event.value == 'PRESS' and event.type in interaction.EXIT_KEYS:
+            if mode is not None:
+                mode.stop()
+            if event.type != 'ESC' and self._painting:
+                self._painting = False
+                return self.release(context)
+            self.cancel(context)
+            return {'CANCELLED'}
+        if event.type == 'RIGHTMOUSE' or (self._mode is not None and self._mode is not mode):
             self.cancel(context)
             return {'CANCELLED'}
         if not self._painting and event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-            return {'RUNNING_MODAL'} if self.begin(context, event) else {'CANCELLED'}
+            return {'RUNNING_MODAL'} if self.begin(context, event.mouse_x, event.mouse_y) else {'CANCELLED'}
         released = event.type == 'LEFTMOUSE' and event.value == 'RELEASE'
         if self._painting and (released or event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}):
-            self._cursor = self.pick(event)
+            self._cursor = self.pick(self.mouse_position(event.mouse_x, event.mouse_y))
             self.paint()
             self._area.tag_redraw()
             if released:
@@ -687,52 +706,6 @@ def apply_snow_modifier(modifier):
         raise RuntimeError("Blender could not apply the snow surface")
 
 
-BRUSH_SIZE_KEY = (
-    "wm.radial_control", {"type": 'F', "value": 'PRESS'},
-    {"properties": [("data_path_primary", "scene.snow_shaker.brush_radius")]},
-)
-
-
-def draw_brush_size(context, layout, tool):
-    layout.prop(context.scene.snow_shaker, "brush_radius", text="Radius")
-
-
-def draw_ring(context, xy, color):
-    radius = context.scene.snow_shaker.brush_radius
-    draw_circle_2d(xy, (0.12, 0.15, 0.20, 0.88), radius + 1, segments=48)
-    draw_circle_2d(xy, color, radius, segments=48)
-
-
-class SnowPaintTool(bpy.types.WorkSpaceTool):
-    bl_space_type = 'VIEW_3D'
-    bl_context_mode = 'OBJECT'
-    bl_idname = "snow_shaker.paint"
-    bl_label = "Brush Snow"
-    bl_description = "Hold or drag to make it snow. Press F to resize"
-    bl_icon = "ops.generic.select_circle"
-    bl_keymap = (("snow_shaker.brush_snow", {"type": 'LEFTMOUSE', "value": 'PRESS'}, None), BRUSH_SIZE_KEY)
-    draw_settings = staticmethod(draw_brush_size)
-
-    @staticmethod
-    def draw_cursor(context, tool, xy):
-        draw_ring(context, xy, (0.76, 0.91, 1.0, 1.0))
-
-
-class SnowShovelTool(bpy.types.WorkSpaceTool):
-    bl_space_type = 'VIEW_3D'
-    bl_context_mode = 'OBJECT'
-    bl_idname = "snow_shaker.shovel"
-    bl_label = "Shovel Snow"
-    bl_description = "Drag across a selected snow preview to clear it. Press F to resize"
-    bl_icon = "ops.transform.shear"
-    bl_keymap = (("snow_shaker.shovel_snow", {"type": 'LEFTMOUSE', "value": 'PRESS'}, None), BRUSH_SIZE_KEY)
-    draw_settings = staticmethod(draw_brush_size)
-
-    @staticmethod
-    def draw_cursor(context, tool, xy):
-        draw_ring(context, xy, (1.0, 0.65, 0.34, 1.0))
-
-
 class SNOWSHAKER_PT_tools(bpy.types.Panel):
     bl_label = "Snow Shaker"
     bl_space_type = 'VIEW_3D'
@@ -741,18 +714,21 @@ class SNOWSHAKER_PT_tools(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        active = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
+        active = interaction.active_mode(context)
         brushes = layout.column(align=True)
         brushes.enabled = context.mode == 'OBJECT'
         brushes.scale_y = 1.15
-        for cls, icon in ((SnowPaintTool, 'BRUSH_DATA'), (SnowShovelTool, 'MOD_DISPLACE')):
+        brushes.operator_context = 'INVOKE_DEFAULT'
+        for key, name, icon, _ in interaction.BRUSHES:
             row = brushes.row(align=True)
-            if cls is SnowShovelTool:
-                row.enabled = bool(is_preview(context.active_object) or (active and active.idname == cls.bl_idname))
-            op = row.operator("wm.tool_set_by_id", text=cls.bl_label, icon=icon,
-                              depress=bool(active and active.idname == cls.bl_idname))
-            op.name = cls.bl_idname
-        layout.label(text="F to resize the brush")
+            enabled = active is not None and active.mode == key
+            if key == 'SHOVEL':
+                row.enabled = enabled or bpy.ops.snow_shaker.shovel_snow.poll()
+            row.operator(interaction.SNOWSHAKER_OT_toggle_brush.bl_idname, text=name, icon=icon,
+                         depress=enabled).mode = key
+        if active is not None:
+            layout.label(text="F to resize")
+            layout.label(text="Enter / Esc to turn off")
         layout.separator()
         box = layout.column(align=True)
         box.operator("snow_shaker.shake_scene", text="Cover Scene", icon='WORLD')
@@ -774,26 +750,41 @@ CLASSES = (
     SNOWSHAKER_OT_adjust_preview,
     SNOWSHAKER_OT_clean_preview,
     SNOWSHAKER_OT_bake_snow,
+    interaction.SNOWSHAKER_OT_toggle_brush,
     SNOWSHAKER_PT_tools,
 )
+
+
+@persistent
+def initialize_scene(_=None):
+    surface.upgrade_surface_groups()
+    manager = bpy.context.window_manager
+    for window in manager.windows if manager is not None else ():
+        tool = window.workspace.tools.from_space_view3d_mode('OBJECT', create=False)
+        if tool is None or tool.idname not in {"snow_shaker.paint", "snow_shaker.shovel"}:
+            continue
+        area = next((area for area in window.screen.areas if area.type == 'VIEW_3D'), None)
+        if area is not None:
+            region = next(region for region in area.regions if region.type == 'WINDOW')
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                bpy.ops.wm.tool_set_by_id(name="builtin.select_box")
 
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.snow_shaker = PointerProperty(type=SnowShakerSettings)
-    bpy.utils.register_tool(SnowPaintTool, separator=True)
-    bpy.utils.register_tool(SnowShovelTool)
-    bpy.app.handlers.load_post.append(surface.upgrade_surface_groups)
-    bpy.app.timers.register(surface.upgrade_surface_groups, first_interval=0.0)
+    bpy.app.handlers.load_pre.append(interaction.stop_all_modes)
+    bpy.app.handlers.load_post.append(initialize_scene)
+    bpy.app.timers.register(initialize_scene, first_interval=0.0)
 
 
 def unregister():
-    bpy.app.handlers.load_post.remove(surface.upgrade_surface_groups)
-    if bpy.app.timers.is_registered(surface.upgrade_surface_groups):
-        bpy.app.timers.unregister(surface.upgrade_surface_groups)
-    bpy.utils.unregister_tool(SnowShovelTool)
-    bpy.utils.unregister_tool(SnowPaintTool)
+    interaction.stop_all_modes()
+    bpy.app.handlers.load_pre.remove(interaction.stop_all_modes)
+    bpy.app.handlers.load_post.remove(initialize_scene)
+    if bpy.app.timers.is_registered(initialize_scene):
+        bpy.app.timers.unregister(initialize_scene)
     del bpy.types.Scene.snow_shaker
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

@@ -1,14 +1,21 @@
-"""Verify F resize, lightweight previews, and stroke merging in Blender 5.3."""
+"""Exercise the sidebar brush modes and native resize in Blender 5.3."""
 
+import importlib
 import traceback
 
 import addon_utils
 import bpy
+from bl_ui.space_toolsystem_common import ToolSelectPanelHelper
 from mathutils import Quaternion
 
 
 def check_viewport():
-    assert addon_utils.enable("bl_ext.user_default.snow_shaker", default_set=False)
+    name = "bl_ext.user_default.snow_shaker"
+    assert addon_utils.enable(name, default_set=False)
+    addon = importlib.import_module(name)
+    tools = ToolSelectPanelHelper._tool_class_from_space_type('VIEW_3D')
+    assert all(not tool.idname.startswith("snow_shaker.") for tool in tools._tools_flatten(tools._tools['OBJECT'])
+               if tool is not None)
     bpy.ops.object.select_all(action='SELECT')
     bpy.ops.object.delete()
     bpy.ops.mesh.primitive_plane_add(size=10)
@@ -18,6 +25,7 @@ def check_viewport():
     area = next(a for a in window.screen.areas if a.type == 'VIEW_3D')
     region = next(r for r in area.regions if r.type == 'WINDOW')
     area.spaces.active.show_region_ui = True
+    sidebar = next(r for r in area.regions if r.type == 'UI')
     view = area.spaces.active.region_3d
     view.view_rotation = Quaternion((1, 0, 0, 0))
     view.view_perspective = 'ORTHO'
@@ -28,20 +36,19 @@ def check_viewport():
     x = region.x + region.width // 2
     y = region.y + region.height // 2
 
-    def activate(name):
-        with bpy.context.temp_override(window=window, area=area, region=region):
-            assert bpy.ops.wm.tool_set_by_id(name=name) == {'FINISHED'}
-        assert window.workspace.tools.from_space_view3d_mode('OBJECT').idname == name
+    def toggle(mode, expected='RUNNING_MODAL'):
+        with bpy.context.temp_override(window=window, area=area, region=sidebar):
+            assert bpy.ops.snow_shaker.toggle_brush('INVOKE_DEFAULT', mode=mode) == {expected}
 
-    def invoke_binding(label, key):
-        config = bpy.context.window_manager.keyconfigs.user
-        keymap = config.keymaps[f"3D View Tool: Object, {label}"]
-        binding = next(item for item in keymap.keymap_items if item.type == key and item.active)
-        namespace, name = binding.idname.split(".")
-        operator = getattr(getattr(bpy.ops, namespace), name)
-        properties = dict(binding.properties.items())
-        with bpy.context.temp_override(window=window, area=area, region=region):
-            assert operator('INVOKE_DEFAULT', **properties) == {'RUNNING_MODAL'}
+    def check_mode(expected):
+        with bpy.context.temp_override(window=window, area=area, region=sidebar):
+            mode = addon.interaction.active_mode(bpy.context)
+        assert (mode.mode if mode is not None else None) == expected
+        if mode is not None:
+            assert mode.canvas_region(sidebar.x + sidebar.width // 2, sidebar.y + sidebar.height // 2) is None
+
+    def press(key, x_offset=0):
+        window.event_simulate(type=key, value='PRESS', x=x + x_offset, y=y)
 
     def drag(offset=0):
         window.event_simulate(type='LEFTMOUSE', value='PRESS', x=x + offset, y=y)
@@ -53,23 +60,39 @@ def check_viewport():
     def snow_count():
         return sum(bool(obj.get("snow_shaker")) for obj in bpy.context.scene.objects)
 
-    activate("snow_shaker.paint")
+    toggle('SNOW')
+    check_mode('SNOW')
+    toggle('SNOW', 'FINISHED')
+    check_mode(None)
+    toggle('SNOW')
     window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x, y=y)
     yield
     before_resize = settings.brush_radius
-    # Hidden Windows test windows can receive simulated modal input without dispatching
-    # tool hotkeys. Resolve the real active keymap before feeding the resize events.
-    invoke_binding("Brush Snow", 'F')
+    press('F')
     yield
     assert any("radial_control" in op.bl_idname.lower() for op in window.modal_operators), "F did not start native resize"
-    window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 38, y=y)
-    window.event_simulate(type='RET', value='PRESS', x=x + 38, y=y)
+    window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 88, y=y)
+    yield
+    press('RET', 88)
     yield
     assert settings.brush_radius != before_resize, "F did not update the brush radius"
+    assert not any("radial_control" in op.bl_idname.lower() for op in window.modal_operators)
+    check_mode(None)
+
+    toggle('SNOW')
+    resize_confirmed = settings.brush_radius
+    press('F')
+    yield
+    window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 21, y=y)
+    yield
+    press('ESC', 21)
+    yield
+    assert settings.brush_radius == resize_confirmed
+    check_mode(None)
     settings.brush_radius = 58
     yield
 
-    invoke_binding("Brush Snow", 'LEFTMOUSE')
+    toggle('SNOW')
     drag()
     before_meshes = len(bpy.data.meshes)
     for _ in range(6):
@@ -84,17 +107,17 @@ def check_viewport():
     assert preview.get("snow_shaker_preview") and snow_count() == 1, "Brush did not create its final mesh"
     assert preview.modifiers[0].type == 'NODES'
     assert len(preview.data.polygons) > 24
+    check_mode('SNOW')
 
     geometry = preview.data
     state = preview["snow_shaker_preview"]
     original_hits, cell = len(state["hits"]), state["cell"]
     settings.brush_radius = 42
-    invoke_binding("Brush Snow", 'LEFTMOUSE')
     drag(offset=40)
     for _ in range(5):
         yield
     assert preview.data == geometry and snow_count() == 1, "Continuation altered the mesh while painting"
-    release(offset=40)
+    press('RET', 40)
     for _ in range(20):
         if preview.data != geometry:
             break
@@ -102,12 +125,14 @@ def check_viewport():
     assert window.view_layer.objects.active == preview and snow_count() == 1
     assert len(preview["snow_shaker_preview"]["hits"]) > original_hits
     assert preview["snow_shaker_preview"]["cell"] == cell
+    check_mode(None)
+    release(offset=40)
+    yield
 
     settings.brush_radius = 21
-    activate("snow_shaker.shovel")
+    toggle('SHOVEL')
     yield
     before_shovel = list(preview["snow_shaker_preview"]["hits"])[6::7]
-    invoke_binding("Shovel Snow", 'LEFTMOUSE')
     drag()
     yield
     assert list(preview["snow_shaker_preview"]["hits"])[6::7] == before_shovel
@@ -115,19 +140,27 @@ def check_viewport():
     yield
     amounts = list(preview["snow_shaker_preview"]["hits"])[6::7]
     assert min(amounts) == 0 and max(amounts) > 1, "Shovel did not clear and pile snow on release"
+    check_mode('SHOVEL')
 
-    activate("snow_shaker.paint")
+    toggle('SNOW', 'FINISHED')
+    check_mode('SNOW')
     yield
     before_cancel = preview.data
-    invoke_binding("Brush Snow", 'LEFTMOUSE')
     drag()
     for _ in range(4):
         yield
-    window.event_simulate(type='ESC', value='PRESS', x=x, y=y)
+    press('ESC')
     yield
     release()
     yield
     assert snow_count() == 1 and preview.data == before_cancel
+    check_mode(None)
+
+    for key in ('ESC', 'NUMPAD_ENTER'):
+        toggle('SNOW')
+        press(key)
+        yield
+        check_mode(None)
 
     with bpy.context.temp_override(window=window, area=area, region=region):
         assert bpy.ops.snow_shaker.adjust_preview('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
@@ -145,7 +178,7 @@ def step():
         next(checks)
         return 0.25
     except StopIteration:
-        print("PASS: Native F resize, mesh-on-release, stroke merge, Shovel, and Adjust Snow", flush=True)
+        print("PASS: Sidebar toggles, native F resize, stroke merge, and Enter/Esc exit", flush=True)
     except Exception:
         traceback.print_exc()
     bpy.ops.wm.quit_blender()
