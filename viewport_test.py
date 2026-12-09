@@ -79,16 +79,17 @@ def check_viewport():
     assert not any("radial_control" in op.bl_idname.lower() for op in window.modal_operators)
     check_mode(None)
 
-    toggle('SNOW')
-    resize_confirmed = settings.brush_radius
-    press('F')
-    yield
-    window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 21, y=y)
-    yield
-    press('ESC', 21)
-    yield
-    assert settings.brush_radius == resize_confirmed
-    check_mode(None)
+    for key in ('ESC', 'RIGHTMOUSE'):
+        toggle('SNOW')
+        resize_confirmed = settings.brush_radius
+        press('F')
+        yield
+        window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 21, y=y)
+        yield
+        press(key, 21)
+        yield
+        assert settings.brush_radius == resize_confirmed
+        check_mode(None)
     settings.brush_radius = 58
     yield
 
@@ -142,6 +143,23 @@ def check_viewport():
     assert min(amounts) == 0 and max(amounts) > 1, "Shovel did not clear and pile snow on release"
     check_mode('SHOVEL')
 
+    before_abort = preview.data
+    drag(offset=47)
+    yield
+    assert any("shovel_snow" in op.bl_idname.lower() for op in window.modal_operators)
+    press('RIGHTMOUSE', 47)
+    yield
+    release(offset=47)
+    yield
+    assert preview.data == before_abort
+    check_mode(None)
+
+    toggle('SHOVEL')
+    press('RIGHTMOUSE')
+    yield
+    check_mode(None)
+
+    toggle('SHOVEL')
     toggle('SNOW', 'FINISHED')
     check_mode('SNOW')
     yield
@@ -149,14 +167,14 @@ def check_viewport():
     drag()
     for _ in range(4):
         yield
-    press('ESC')
+    press('RIGHTMOUSE')
     yield
     release()
     yield
     assert snow_count() == 1 and preview.data == before_cancel
     check_mode(None)
 
-    for key in ('ESC', 'NUMPAD_ENTER'):
+    for key in ('ESC', 'NUMPAD_ENTER', 'RIGHTMOUSE'):
         toggle('SNOW')
         press(key)
         yield
@@ -178,7 +196,7 @@ def step():
         next(checks)
         return 0.25
     except StopIteration:
-        print("PASS: Sidebar toggles, native F resize, stroke merge, and Enter/Esc exit", flush=True)
+        print("PASS: Sidebar toggles, native F resize, stroke merge, and right-click cancel", flush=True)
     except Exception:
         traceback.print_exc()
     bpy.ops.wm.quit_blender()

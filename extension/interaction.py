@@ -11,7 +11,9 @@ BRUSHES = (
     ('SNOW', "Brush Snow", 'BRUSH_DATA', (0.76, 0.91, 1.0, 1.0)),
     ('SHOVEL', "Shovel Snow", 'MOD_DISPLACE', (1.0, 0.65, 0.34, 1.0)),
 )
-EXIT_KEYS = {'RET', 'NUMPAD_ENTER', 'ESC'}
+CONFIRM_KEYS = {'RET', 'NUMPAD_ENTER'}
+CANCEL_KEYS = {'ESC', 'RIGHTMOUSE'}
+EXIT_KEYS = CONFIRM_KEYS | CANCEL_KEYS
 MODES = {}
 
 
@@ -35,7 +37,7 @@ def contains(region, x, y):
 class SNOWSHAKER_OT_toggle_brush(bpy.types.Operator):
     bl_idname = "snow_shaker.toggle_brush"
     bl_label = "Toggle Snow Shaker Brush"
-    bl_description = "Turn this brush on or off. Enter and Esc also turn it off"
+    bl_description = "Turn this brush on or off. Enter finishes, Esc or right-click cancels"
     bl_options = {'INTERNAL', 'MODAL_PRIORITY'}
 
     mode: EnumProperty(items=[(key, name, "") for key, name, _, _ in BRUSHES])
@@ -76,7 +78,7 @@ class SNOWSHAKER_OT_toggle_brush(bpy.types.Operator):
 
     def show_status(self):
         name = next(name for key, name, _, _ in BRUSHES if self.mode == key)
-        self.workspace.status_text_set(f"{name}   •   F Resize   •   Enter / Esc Turn off")
+        self.workspace.status_text_set(f"{name}   •   F Resize   •   Enter Finish   •   Esc / RMB Cancel")
 
     def stop(self):
         if MODES.get(self.window_key) is self:

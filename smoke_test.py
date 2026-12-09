@@ -85,12 +85,19 @@ simulated = addon.preview_from_hits(context, fall.hits, settings.cell, settings.
 assert_manifold(simulated.data)
 print("Snowfall gravity, roof collisions, and local accumulation passed")
 
+assert not bpy.ops.snow_shaker.shake_scene.poll(), "Cover Selected should skip selected snow previews"
+simulated.select_set(False)
+assert not bpy.ops.snow_shaker.shake_scene.poll()
+floor.select_set(True)
+context.view_layer.objects.active = floor
 assert bpy.ops.snow_shaker.shake_scene() == {'FINISHED'}
 preview = context.active_object
 assert preview.name.startswith("Snow Preview")
 assert_manifold(preview.data)
+covered = snow.load_hits(preview[snow.PREVIEW])
+assert all(abs(hit.z) < 0.01 for layers in covered.values() for hit in layers), "Unselected objects should not receive snow"
 assert floor.data.polygons and snow.PREVIEW not in floor
-print("Scene coverage, layered exposure, visibility, instancing, mirroring, and watertight preview passed")
+print("Cover Selected, layered exposure, visibility, instancing, mirroring, and watertight preview passed")
 
 for obj in context.selected_objects:
     obj.select_set(False)

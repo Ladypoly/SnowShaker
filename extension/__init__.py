@@ -31,10 +31,6 @@ def wait_cursor(window):
 
 
 class SnowShakerSettings(bpy.types.PropertyGroup):
-    selected_only: BoolProperty(
-        name="Selected Objects Only",
-        description="Limit Cover Scene to selected visible objects and their instances",
-    )
     brush_radius: IntProperty(
         name="Brush Radius", description="Brush radius in viewport pixels (F)",
         default=62, min=6, max=480, soft_max=240, subtype='PIXEL',
@@ -194,19 +190,20 @@ def rebuild_preview(obj, depth, seed, min_patch, coverage):
 
 class SNOWSHAKER_OT_shake_scene(bpy.types.Operator):
     bl_idname = "snow_shaker.shake_scene"
-    bl_label = "Shake Scene"
-    bl_description = "Sprinkle snow over exposed surfaces in the chosen scope"
+    bl_label = "Cover Selected"
+    bl_description = "Sprinkle snow onto selected visible objects and their evaluated instances"
     bl_options = {'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT'
+        return context.mode == 'OBJECT' and any(
+            not obj.get(snow.SNOW_TAG) and (obj.type in snow.MESH_TYPES or obj.instance_type != 'NONE')
+            for obj in context.selected_objects)
 
     def execute(self, context):
-        settings = context.scene.snow_shaker
         try:
             with wait_cursor(context.window):
-                tree, bounds = snow.scene_geometry(context, settings.selected_only)
+                tree, bounds = snow.scene_geometry(context, True)
                 cell = snow.scene_cell_size(bounds)
                 for _ in range(5):
                     try:
@@ -215,7 +212,7 @@ class SNOWSHAKER_OT_shake_scene(bpy.types.Operator):
                     except snow.ShakerError:
                         cell *= 1.6
                 else:
-                    raise snow.ShakerError("Scene is too wide. Select the objects to cover or use Brush Snow")
+                    raise snow.ShakerError("Selection is too wide. Select fewer objects or use Brush Snow")
                 create_preview(context, tree, bounds, columns, cell, cell * 0.9)
         except snow.ShakerError as error:
             self.report({'WARNING'}, str(error))
@@ -265,7 +262,7 @@ class SnowBrush:
             return False
         self._painting = True
         self.paint()
-        self._workspace.status_text_set("Release to apply   •   Enter Apply and turn off   •   Esc Cancel and turn off")
+        self._workspace.status_text_set("Release to apply   •   Enter Apply and turn off   •   Esc / RMB Cancel and turn off")
         self._area.tag_redraw()
         return True
 
@@ -333,12 +330,12 @@ class SnowBrush:
         if event.value == 'PRESS' and event.type in interaction.EXIT_KEYS:
             if mode is not None:
                 mode.stop()
-            if event.type != 'ESC' and self._painting:
+            if event.type in interaction.CONFIRM_KEYS and self._painting:
                 self._painting = False
                 return self.release(context)
             self.cancel(context)
             return {'CANCELLED'}
-        if event.type == 'RIGHTMOUSE' or (self._mode is not None and self._mode is not mode):
+        if self._mode is not None and self._mode is not mode:
             self.cancel(context)
             return {'CANCELLED'}
         if not self._painting and event.type == 'LEFTMOUSE' and event.value == 'PRESS':
@@ -728,11 +725,10 @@ class SNOWSHAKER_PT_tools(bpy.types.Panel):
                          depress=enabled).mode = key
         if active is not None:
             layout.label(text="F to resize")
-            layout.label(text="Enter / Esc to turn off")
+            layout.label(text="Enter to finish")
+            layout.label(text="Esc / RMB to cancel")
         layout.separator()
-        box = layout.column(align=True)
-        box.operator("snow_shaker.shake_scene", text="Cover Scene", icon='WORLD')
-        box.prop(context.scene.snow_shaker, "selected_only", text="Selected Objects Only")
+        layout.operator("snow_shaker.shake_scene", icon='RESTRICT_SELECT_OFF')
         layout.separator()
         edit = layout.column(align=True)
         edit.operator("snow_shaker.adjust_preview", text="Adjust Snow", icon='MODIFIER')
