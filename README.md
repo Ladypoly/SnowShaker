@@ -2,9 +2,9 @@
 
 Sprinkle snow onto a Blender scene, shovel paths, and bake the result into editable meshes with packed UVs. Snow Shaker draws a lightweight preview while you paint and builds the Geometry Nodes surface on release.
 
-[Download Snow Shaker 1.4.2](https://github.com/Ladypoly/SnowShaker/releases/tag/v1.4.2)
+[Download Snow Shaker 1.5.1](https://github.com/Ladypoly/SnowShaker/releases/tag/v1.5.1)
 
-![An animated Blender demo of brushing snow onto a miniature clearing, shoveling a path, and covering a selected bench](docs/showcase.webp)
+![Snow Shaker in Blender 5.3. Large flakes fall over a miniature clearing, then Live Shovel pushes the snow into a bank and settles it into an editable mesh.](docs/showcase.webp)
 
 ## Install
 
@@ -14,8 +14,9 @@ Sprinkle snow onto a Blender scene, shovel paths, and bake the result into edita
 
 ## Use
 
-- Click **Brush Snow** in the sidebar to turn it on. Hold or drag to see falling and settled flakes. Release to build the mesh. Keep the snow preview selected to merge the next stroke into it, or deselect it to start another object.
-- Select a snow preview and toggle **Shovel Snow** to clear a path and push snow into banks. Click either active brush again to turn it off.
+- Click **Brush Snow** in the sidebar to turn it on. Hold or drag to see falling and settled flakes drawn as soft sprites. Release to build the mesh. Keep the snow preview selected to merge the next stroke into it, or deselect it to start another object.
+- Select a snow preview and toggle **Shovel Snow** to clear a path and push snow into banks. Small snow puffs mark the stroke while you drag. Click an active brush again to turn it off.
+- Toggle **Live Shovel** on a selected snow preview to push shaded snow clumps with the brush. Release to settle the pile and rebuild the same editable Snow Preview. This mode simulates a local patch on one connected surface per stroke and requires Windows x64 with a Vulkan 1.2 GPU. Take a new stroke to work farther along the surface. [Nebula](https://github.com/20niship/nebula)
 - Press **F** in the viewport to resize. Click to accept the size and keep the brush on. **Enter** accepts the current stroke or resize and turns the brush off. **Esc** or **right-click** cancels it and turns the brush off.
 - **Cover Selected** sprinkles the visible objects you selected in one pass. The extension sets sampling detail automatically. Use the brush up close to catch fine branches and narrow rails.
 - **Adjust Snow** changes depth and retained coverage on a selected preview. **More Settings** shows the controls for patch size, variation, and smoothing. You can restore the original deposits with Retained Coverage. Shoveled areas stay clear.
@@ -30,8 +31,21 @@ Run these commands from this folder with Blender 5.3.
 
 ```text
 blender --command extension build --source-dir extension --output-dir .
-blender --command extension validate snow_shaker-1.4.2.zip
+blender --command extension validate snow_shaker-1.5.1.zip
 ```
+
+To include Live Shovel in a Windows build, build the native worker first. Clone Nebula at commit
+`7e1d65f9e6e1f02cbd32d040f95e394555c221eb` and initialize its `third_party/VulkanMemoryAllocator`
+submodule. Use MSVC, the Vulkan SDK with `glslc`, and GLM and tinyobjloader source checkouts.
+
+```text
+cmake -S native -B build-nebula -A x64 -DNEBULA_ROOT=path/to/nebula -DGLM_INCLUDE=path/to/glm -DTINYOBJ_INCLUDE=path/to/tinyobjloader
+cmake --build build-nebula --config Release
+cmake --install build-nebula --config Release --prefix extension/nebula_runtime
+```
+
+The install step stages the worker, precompiled shaders, and dependency notices. Builds without the
+worker still support the regular Snow Shaker tools.
 
 Install the ZIP in the default user extension repository, then run the checks.
 

@@ -10,7 +10,9 @@ from gpu_extras.presets import draw_circle_2d
 BRUSHES = (
     ('SNOW', "Brush Snow", 'BRUSH_DATA', (0.76, 0.91, 1.0, 1.0)),
     ('SHOVEL', "Shovel Snow", 'MOD_DISPLACE', (1.0, 0.65, 0.34, 1.0)),
+    ('LIVE_SHOVEL', "Live Shovel", 'FORCE_VORTEX', (0.50, 0.96, 0.81, 1.0)),
 )
+OPERATORS = {'SNOW': "brush_snow", 'SHOVEL': "shovel_snow", 'LIVE_SHOVEL': "live_shovel"}
 CONFIRM_KEYS = {'RET', 'NUMPAD_ENTER'}
 CANCEL_KEYS = {'ESC', 'RIGHTMOUSE'}
 EXIT_KEYS = CONFIRM_KEYS | CANCEL_KEYS
@@ -52,7 +54,7 @@ class SNOWSHAKER_OT_toggle_brush(bpy.types.Operator):
         if current is not None and current.area == context.area and current.mode == self.mode:
             current.stop()
             return {'FINISHED'}
-        if self.mode == 'SHOVEL' and not bpy.ops.snow_shaker.shovel_snow.poll():
+        if self.mode != 'SNOW' and not getattr(bpy.ops.snow_shaker, OPERATORS[self.mode]).poll():
             self.report({'WARNING'}, "Select a snow preview to shovel")
             return {'CANCELLED'}
         if current is not None:
@@ -142,7 +144,7 @@ class SNOWSHAKER_OT_toggle_brush(bpy.types.Operator):
             if event.type == 'F':
                 bpy.ops.wm.radial_control('INVOKE_DEFAULT', data_path_primary="scene.snow_shaker.brush_radius")
                 return {'RUNNING_MODAL'}
-            operator = bpy.ops.snow_shaker.brush_snow if self.mode == 'SNOW' else bpy.ops.snow_shaker.shovel_snow
+            operator = getattr(bpy.ops.snow_shaker, OPERATORS[self.mode])
             if operator.poll():
                 self.stroke_start = (event.mouse_x, event.mouse_y)
                 try:

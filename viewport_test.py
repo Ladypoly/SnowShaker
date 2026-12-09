@@ -187,6 +187,72 @@ def check_viewport():
     yield
     assert window.view_layer.objects.active == preview
 
+    if addon.live.available():
+        # A fresh sloping sheet makes it possible to measure the shovel's displacement.
+        source = bpy.data.objects.new("Slope Test", bpy.data.meshes.new("Slope Test"))
+        bpy.context.scene.collection.objects.link(source)
+        source.data.from_pydata([(-4, -4, 0.64), (4, -4, -0.64), (4, 4, -0.64), (-4, 4, 0.64)],
+                                [], [(0, 1, 2, 3)])
+        plane.hide_set(True)
+        preview.hide_set(True)
+        cell = 0.1
+        layers = {(i, j): [addon.snow.Hit(-0.16 * (i + 0.5) * cell, 0.158, 0, 0.987)]
+                  for i in range(-19, 20) for j in range(-16, 16)}
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            preview = addon.preview_from_hits(bpy.context, layers, cell, 0.13, 1)
+        settings.brush_radius = 55
+        initial = list(preview[addon.snow.PREVIEW]["hits"])
+        original_mesh = preview.data
+        yield
+
+        def wide_drag():
+            window.event_simulate(type='LEFTMOUSE', value='PRESS', x=x - 38, y=y)
+            window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 72, y=y)
+
+        toggle('LIVE_SHOVEL')
+        wide_drag()
+        for _ in range(32):
+            if preview.data != original_mesh:
+                break
+            yield
+        assert preview.data != original_mesh, "Live Shovel did not show an in-progress cut"
+        assert addon.LIVE_STROKES and list(preview[addon.snow.PREVIEW]["hits"]) == initial
+        for _ in range(3):
+            yield
+        stroke, = addon.LIVE_STROKES
+        assert stroke._grain_sprites[1] == len(stroke._positions) and stroke._positions != stroke._patch.particles
+        press('RIGHTMOUSE')
+        yield
+        assert not addon.LIVE_STROKES and preview.data == original_mesh
+        assert list(preview[addon.snow.PREVIEW]["hits"]) == initial
+        check_mode(None)
+        window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x + 72, y=y)
+        yield
+
+        toggle('LIVE_SHOVEL')
+        wide_drag()
+        yield
+        window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x + 72, y=y)
+        for _ in range(40):
+            if not addon.LIVE_STROKES:
+                break
+            yield
+        assert not addon.LIVE_STROKES and preview.data != original_mesh, "Live Shovel did not commit on release"
+        settled = list(preview[addon.snow.PREVIEW]["hits"])
+        assert settled != initial and min(settled[6::7]) < 0.3 and max(settled[6::7]) > 1.15, (
+            min(settled[6::7]), max(settled[6::7]))
+        assert preview.modifiers.get(addon.snow.SMOOTH).type == 'NODES'
+        check_mode('LIVE_SHOVEL')
+        miss = list(preview[addon.snow.PREVIEW]["hits"])
+        press('RET')
+        yield
+        check_mode(None)
+        assert list(preview[addon.snow.PREVIEW]["hits"]) == miss
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            assert bpy.ops.snow_shaker.bake_snow() == {'FINISHED'}
+        assert preview.data.uv_layers.active and addon.snow.PREVIEW not in preview
+        print("PASS: Nebula live draw, right-click restore, settling, editable preview, and UV bake", flush=True)
+
 
 checks = check_viewport()
 

@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from collections import deque
 from contextlib import contextmanager
 from itertools import islice
 from math import pi, radians
+from random import Random
 from time import perf_counter
 
 import bpy
-import gpu
+import numpy as np
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty
 from bpy_extras import view3d_utils
-from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-from . import interaction, snow, surface
+from . import billboards, interaction, live, snow, surface
 from .fall import Snowfall
 
 SNOW_SLOPE = radians(74)
@@ -362,7 +363,6 @@ class SNOWSHAKER_OT_brush_snow(SnowBrush, bpy.types.Operator):
     def prepare(self, context):
         self._tree, _ = snow.scene_geometry(context, False)
         self._matrix = self._inverse = Matrix.Identity(4)
-        self._point_shader = gpu.shader.from_builtin('POINT_UNIFORM_COLOR')
 
     def invoke(self, context, event):
         self._handler = self._timer = None
@@ -397,8 +397,9 @@ class SNOWSHAKER_OT_brush_snow(SnowBrush, bpy.types.Operator):
         self._burst = min(320, max(14, int(area * 1.8)))
         self._rate = min(900, max(110, area * 3.2))
         self._carry = 0.0
-        self._settled_batch = None
+        self._settled_sprites = None
         self._drawn_revision = -1
+        self._settled_sprite_size = self._cell * max(col.length for col in self._landing_frame.col[:2]) * 0.46
         self._last_tick = perf_counter()
         self._manager = context.window_manager
         self._handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_flakes, (), 'WINDOW', 'POST_VIEW')
@@ -433,27 +434,18 @@ class SNOWSHAKER_OT_brush_snow(SnowBrush, bpy.types.Operator):
         if bpy.context.area != self._area:
             return
         if self._drawn_revision != self._simulation.revision:
-            self._drawn_revision = self._simulation.revision
             positions = [
-                self._landing_frame @ Vector(((i + 0.5) * self._cell, (j + 0.5) * self._cell,
-                                              hit.z + min(self._cell * 0.22, self._depth * 0.3)))
+                (*(self._landing_frame @ Vector(((i + 0.5) * self._cell, (j + 0.5) * self._cell,
+                                                 hit.z + min(self._cell * 0.22, self._depth * 0.3)))),
+                 min(1.0, hit.amount * 0.5))
                 for (i, j), layers in islice(reversed(self._simulation.hits.items()), 1600)
                 for hit in layers[:2]
             ]
-            self._settled_batch = batch_for_shader(self._point_shader, 'POINTS', {"pos": positions}) if positions else None
-        flakes = [flake.position for flake in self._simulation.flakes]
-        falling_batch = batch_for_shader(self._point_shader, 'POINTS', {"pos": flakes}) if flakes else None
-        previous_depth = gpu.state.depth_test_get()
-        gpu.state.depth_test_set('LESS_EQUAL')
-        try:
-            self._point_shader.bind()
-            self._point_shader.uniform_float("color", (0.92, 0.97, 1.0, 1.0))
-            for batch, size in ((self._settled_batch, 5.0), (falling_batch, 3.6)):
-                if batch is not None:
-                    self._point_shader.uniform_float("size", size)
-                    batch.draw(self._point_shader)
-        finally:
-            gpu.state.depth_test_set(previous_depth)
+            self._settled_sprites = billboards.upload(positions)
+            self._drawn_revision = self._simulation.revision
+        flakes = billboards.upload([(*flake.position, flake.phase / (2 * pi)) for flake in self._simulation.flakes])
+        billboards.draw(self._view, (self._settled_sprites, billboards.SETTLED, self._settled_sprite_size),
+                        (flakes, billboards.FALLING, self._radius * 0.053))
 
     def cancel(self, context):
         if self._timer is not None:
@@ -462,7 +454,7 @@ class SNOWSHAKER_OT_brush_snow(SnowBrush, bpy.types.Operator):
         if self._handler is not None:
             bpy.types.SpaceView3D.draw_handler_remove(self._handler, 'WINDOW')
             self._handler = None
-        self._settled_batch = None
+        self._settled_sprites = None
         super().cancel(context)
 
     def finish(self, context):
@@ -492,11 +484,7 @@ class SNOWSHAKER_OT_brush_snow(SnowBrush, bpy.types.Operator):
             self.report({'INFO'}, "Snow was added to the preview. Use Adjust Snow to reveal more deposits")
 
 
-class SNOWSHAKER_OT_shovel_snow(SnowBrush, bpy.types.Operator):
-    bl_idname = "snow_shaker.shovel_snow"
-    bl_label = "Shovel Snow"
-    bl_description = "Drag through snow and release to clear a path and pile snow along its edges"
-    bl_options = {'UNDO'}
+class ShovelBrush(SnowBrush):
     target = "the snow preview"
 
     @classmethod
@@ -517,6 +505,74 @@ class SNOWSHAKER_OT_shovel_snow(SnowBrush, bpy.types.Operator):
     def start_stroke(self, context):
         self._radius = max(self._radius, self._cell * 0.72)
 
+
+class SNOWSHAKER_OT_shovel_snow(ShovelBrush, bpy.types.Operator):
+    bl_idname = "snow_shaker.shovel_snow"
+    bl_label = "Shovel Snow"
+    bl_description = "Drag through snow and release to clear a path and pile snow along its edges"
+    bl_options = {'UNDO'}
+
+    def invoke(self, context, event):
+        self._puff_handler = self._puff_timer = None
+        return super().invoke(context, event)
+
+    def start_stroke(self, context):
+        super().start_stroke(context)
+        self._puffs = deque(maxlen=150)
+        self._puff_random = Random(1)
+        self._puff_manager = context.window_manager
+        self._puff_handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_puffs, (), 'WINDOW', 'POST_VIEW')
+        self._puff_timer = self._puff_manager.event_timer_add(1 / 30, window=context.window)
+
+    def paint(self):
+        first = len(self._stamps)
+        super().paint()
+        now = perf_counter()
+        rng = self._puff_random
+        for index in range(first, len(self._stamps)):
+            point = self._stamps[index]
+            tangent = point - self._stamps[index - 1] if index else Vector((1, 0, 0))
+            tangent.z = 0
+            tangent.normalize()
+            side = Vector((-tangent.y, tangent.x, 0))
+            for grain in range(10):
+                sign = 1 if grain % 2 else -1
+                start = point + side * (sign * rng.uniform(0.13, 0.62) * self._radius)
+                direction = tangent * rng.uniform(0.04, 0.30) + side * (sign * rng.uniform(0.2, 0.81))
+                direction.z = rng.uniform(0.39, 0.94)
+                self._puffs.append((now, start, direction * self._radius, rng.uniform(0.31, 0.50)))
+
+    def modal(self, context, event):
+        if event.type == 'TIMER' and self._puff_timer is not None and self._puffs:
+            self._area.tag_redraw()
+        return super().modal(context, event)
+
+    def draw_puffs(self):
+        if bpy.context.area != self._area:
+            return
+        now = perf_counter()
+        while self._puffs and now - self._puffs[0][0] >= 0.50:
+            self._puffs.popleft()
+        samples = []
+        for born, start, travel, duration in self._puffs:
+            age = (now - born) / duration
+            if age < 1:
+                lift = 0.07 * self._radius + travel.z * age * (1.0 - age)
+                position = start + travel * age
+                position.z = start.z + lift
+                samples.append((*(self._matrix @ position), 1.0 - age))
+        puffs = billboards.upload(samples)
+        billboards.draw(self._view, (puffs, billboards.PUFFS, self._radius * 0.095))
+
+    def cancel(self, context):
+        if self._puff_timer is not None:
+            self._puff_manager.event_timer_remove(self._puff_timer)
+            self._puff_timer = None
+        if self._puff_handler is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(self._puff_handler, 'WINDOW')
+            self._puff_handler = None
+        super().cancel(context)
+
     def finish(self, context):
         obj = self._object
         if not is_preview(obj):
@@ -534,6 +590,156 @@ class SNOWSHAKER_OT_shovel_snow(SnowBrush, bpy.types.Operator):
         else:
             replace_preview_mesh(obj, mesh, snow.store_hits(hits, cell, depth, seed, min_patch, coverage))
         self.report({'INFO'}, "Shoveled the Snow Preview")
+
+
+LIVE_STROKES = set()
+
+
+@persistent
+def stop_live_strokes(_=None):
+    for stroke in tuple(LIVE_STROKES):
+        stroke.cancel(bpy.context)
+
+
+class SNOWSHAKER_OT_live_shovel(ShovelBrush, bpy.types.Operator):
+    bl_idname = "snow_shaker.live_shovel"
+    bl_label = "Live Shovel"
+    bl_description = "Push a local patch of snow with Nebula and release to rebuild the Snow Preview"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        if not live.available():
+            cls.poll_message_set("Live Shovel requires the Windows x64 build and a Vulkan 1.2 GPU")
+            return False
+        return super().poll(context)
+
+    def invoke(self, context, event):
+        self._worker = self._handler = self._timer = None
+        self._original = self._draft = self._grain_sprites = None
+        self._ending = self._closed = self._moved = False
+        return super().invoke(context, event)
+
+    def start_stroke(self, context):
+        obj = self._object
+        record = obj[snow.PREVIEW]
+        self._stored_depth = record["depth"]
+        modifier = obj.modifiers.get(snow.SMOOTH)
+        depth = surface.modifier_input(modifier, "Snow Depth").value if surface.is_surface(modifier) else self._stored_depth
+        with wait_cursor(context.window):
+            self._patch = live.Patch(context, obj, self._cursor, self._radius, depth)
+            self._worker = live.Worker(self._patch)
+        self._world_matrix = np.asarray(self._matrix, dtype=np.float32)
+        scale = max(col.length for col in self._matrix.col[:2])
+        self._sprite_size = self._cell * scale * 0.40
+        self._goal = self._patch.start
+        self._positions = []
+        self._manager = context.window_manager
+        self._handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_grains, (), 'WINDOW', 'POST_VIEW')
+        self._timer = self._manager.event_timer_add(1 / 45, window=context.window)
+        LIVE_STROKES.add(self)
+
+    def paint(self):
+        if self._cursor is not None:
+            target = self._patch.target(self._cursor)
+            if self._moved or sum((x - y)**2 for x, y in zip(target, self._patch.start)) > 0.018**2:
+                self._moved = True
+                self._goal = target
+
+    def release(self, context):
+        if not self._moved:
+            self.cancel(context)
+            return {'CANCELLED'}
+        self._ending = True
+        self._workspace.status_text_set("Settling snow   •   Esc / RMB Cancel")
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if self._closed:
+            return {'CANCELLED', 'PASS_THROUGH'}
+        mode = interaction.active_mode(context)
+        if (context.area != self._area or context.mode != 'OBJECT'
+                or (mode is not None and mode.mode != 'LIVE_SHOVEL')):
+            self.cancel(context)
+            return {'CANCELLED', 'PASS_THROUGH'}
+        if event.type == 'TIMER' and self._timer is not None:
+            if self._mode is not None and self._mode is not mode and not self._ending:
+                self.cancel(context)
+                return {'CANCELLED'}
+            try:
+                frame = self._worker.poll()
+                if frame is not None:
+                    final, self._positions = frame
+                    if final:
+                        return self.apply_stroke(context)
+                    if self._moved:
+                        self.preview_grains()
+                if self._moved and not self._worker.pending:
+                    self._worker.send(2 if self._ending else 1, self._goal)
+            except (OSError, RuntimeError, snow.ShakerError) as error:
+                self.report({'WARNING'}, str(error))
+                self.cancel(context)
+                return {'CANCELLED'}
+            return {'RUNNING_MODAL'}
+        if self._ending and event.type not in interaction.CANCEL_KEYS:
+            return {'PASS_THROUGH'} if event.type == 'TIMER' else {'RUNNING_MODAL'}
+        return super().modal(context, event)
+
+    def preview_grains(self):
+        if self._draft is None:
+            patch = self._patch
+            patch.cut()
+            draft = new_mesh(patch.hits, patch.cell, self._stored_depth, patch.seed, patch.min_patch, patch.coverage)
+            original = self._object.data
+            self._draft = draft if draft is not None else bpy.data.meshes.new("Live Shovel Preview")
+            self._original = original
+            for material in original.materials:
+                self._draft.materials.append(material)
+            self._object.data = self._draft
+        patch = self._patch
+        grains = np.asarray(self._positions, dtype=np.float32)[:, (0, 2, 1, 3)]
+        local = grains[:, :3] / patch.scale + np.asarray((patch.x0, patch.y0, patch.z0), dtype=np.float32)
+        grains[:, :3] = local @ self._world_matrix[:3, :3].T + self._world_matrix[:3, 3]
+        self._grain_sprites = billboards.upload(grains)
+        self._area.tag_redraw()
+
+    def draw_grains(self):
+        if bpy.context.area == self._area:
+            billboards.draw(self._view, (self._grain_sprites, billboards.GRAINS, self._sprite_size))
+
+    def restore(self):
+        if self._draft is not None:
+            if self._object.data == self._draft:
+                self._object.data = self._original
+            if self._draft.users == 0:
+                bpy.data.meshes.remove(self._draft)
+            self._draft = self._original = None
+
+    def cancel(self, context):
+        if self._closed:
+            return
+        self._closed = True
+        LIVE_STROKES.discard(self)
+        self.restore()
+        if self._timer is not None:
+            self._manager.event_timer_remove(self._timer)
+        if self._handler is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(self._handler, 'WINDOW')
+        self._grain_sprites = None
+        if self._worker is not None:
+            self._worker.close()
+        super().cancel(context)
+
+    def finish(self, context):
+        self.restore()
+        patch = self._patch
+        patch.deposit(self._positions)
+        args = (patch.hits, patch.cell, self._stored_depth, patch.seed, patch.min_patch, patch.coverage)
+        mesh = new_mesh(*args)
+        if mesh is None:
+            raise snow.ShakerError("The live stroke left too little snow to form a mesh")
+        replace_preview_mesh(self._object, mesh, snow.store_hits(*args))
+        self.report({'INFO'}, "Live Shovel rebuilt the Snow Preview")
 
 
 class SNOWSHAKER_OT_adjust_preview(bpy.types.Operator):
@@ -719,8 +925,8 @@ class SNOWSHAKER_PT_tools(bpy.types.Panel):
         for key, name, icon, _ in interaction.BRUSHES:
             row = brushes.row(align=True)
             enabled = active is not None and active.mode == key
-            if key == 'SHOVEL':
-                row.enabled = enabled or bpy.ops.snow_shaker.shovel_snow.poll()
+            if key != 'SNOW':
+                row.enabled = enabled or getattr(bpy.ops.snow_shaker, interaction.OPERATORS[key]).poll()
             row.operator(interaction.SNOWSHAKER_OT_toggle_brush.bl_idname, text=name, icon=icon,
                          depress=enabled).mode = key
         if active is not None:
@@ -743,6 +949,7 @@ CLASSES = (
     SNOWSHAKER_OT_shake_scene,
     SNOWSHAKER_OT_brush_snow,
     SNOWSHAKER_OT_shovel_snow,
+    SNOWSHAKER_OT_live_shovel,
     SNOWSHAKER_OT_adjust_preview,
     SNOWSHAKER_OT_clean_preview,
     SNOWSHAKER_OT_bake_snow,
@@ -770,13 +977,18 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.snow_shaker = PointerProperty(type=SnowShakerSettings)
+    bpy.app.handlers.load_pre.append(stop_live_strokes)
+    bpy.app.handlers.save_pre.append(stop_live_strokes)
     bpy.app.handlers.load_pre.append(interaction.stop_all_modes)
     bpy.app.handlers.load_post.append(initialize_scene)
     bpy.app.timers.register(initialize_scene, first_interval=0.0)
 
 
 def unregister():
+    stop_live_strokes()
     interaction.stop_all_modes()
+    bpy.app.handlers.load_pre.remove(stop_live_strokes)
+    bpy.app.handlers.save_pre.remove(stop_live_strokes)
     bpy.app.handlers.load_pre.remove(interaction.stop_all_modes)
     bpy.app.handlers.load_post.remove(initialize_scene)
     if bpy.app.timers.is_registered(initialize_scene):
@@ -784,3 +996,4 @@ def unregister():
     del bpy.types.Scene.snow_shaker
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
+    billboards.program.cache_clear()
