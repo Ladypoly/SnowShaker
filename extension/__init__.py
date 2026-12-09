@@ -2,9 +2,11 @@
 
 from collections import deque
 from contextlib import contextmanager
+from importlib import reload
 from itertools import islice
 from math import pi, radians
 from random import Random
+from sys import modules
 from time import perf_counter
 
 import bpy
@@ -14,6 +16,12 @@ from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty
 from bpy_extras import view3d_utils
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
+
+# Blender can reload the add-on entry point while retaining its imported modules.
+for _name in ("snow", "fall", "billboards", "interaction", "live", "surface"):
+    _module = modules.get(f"{__package__}.{_name}")
+    if _module is not None:
+        reload(_module)
 
 from . import billboards, interaction, live, snow, surface
 from .fall import Snowfall
@@ -86,6 +94,7 @@ def create_preview(context, tree, bounds, columns, cell, depth):
     hits = snow.sample_snow(tree, bounds, columns, cell, 1.0, SNOW_SLOPE, CANOPY_REACH, 1)
     if not hits:
         raise snow.ShakerError("No snow landed on the surfaces in this area")
+    snow.fill_supported_gaps(hits, tree, cell, SNOW_SLOPE)
     return preview_from_hits(context, hits, cell, depth, 1)
 
 
@@ -177,11 +186,13 @@ def remove_preview(obj):
         bpy.data.meshes.remove(mesh)
 
 
-def rebuild_preview(obj, depth, seed, min_patch, coverage):
+def rebuild_preview(obj, depth, seed, min_patch, coverage, gap_tree=None):
     state = obj[snow.PREVIEW]
     cell = state["cell"]
     hits = snow.load_hits(state)
     visible_before = sum(hit.amount > 0 and hit.visible for layers in hits.values() for hit in layers)
+    if gap_tree is not None:
+        snow.fill_supported_gaps(hits, gap_tree, cell, SNOW_SLOPE, obj.matrix_world)
     mesh = new_mesh(hits, cell, depth, seed, min_patch, coverage)
     replace_preview_mesh(obj, mesh, snow.store_hits(hits, cell, depth, seed, min_patch, coverage))
     set_surface_depth(obj, depth)
@@ -223,6 +234,8 @@ class SNOWSHAKER_OT_shake_scene(bpy.types.Operator):
 
 
 class SnowBrush:
+    persistent_session = False
+
     @classmethod
     def poll(cls, context):
         return context.mode == 'OBJECT' and context.area is not None and context.area.type == 'VIEW_3D'
@@ -237,26 +250,27 @@ class SnowBrush:
         self._stamps = []
         self._last = None
         self._painting = False
-        start = self._mode.stroke_start if self._mode is not None else None
-        if start is None and event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-            start = (event.mouse_x, event.mouse_y)
+        start = self.initial_pointer(event)
         if start is not None and not self.begin(context, *start):
             return {'CANCELLED'}
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
+
+    def initial_pointer(self, event):
+        start = self._mode.stroke_start if self._mode is not None else None
+        if start is None and event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            return event.mouse_x, event.mouse_y
+        return start
 
     def begin(self, context, mouse_x, mouse_y):
         try:
             with wait_cursor(context.window):
                 self.prepare(context)
             coords = self.mouse_position(mouse_x, mouse_y)
-            self._cursor = self.pick(coords)
+            self._cursor = self.anchor(coords)
             if self._cursor is None:
                 raise snow.ShakerError("Start the stroke over " + self.target)
-            size = context.scene.snow_shaker.brush_radius
-            edge = view3d_utils.region_2d_to_location_3d(
-                self._region, self._view, (coords[0] + size, coords[1]), self._matrix @ self._cursor)
-            self._radius = max(0.0001, (self._inverse @ edge - self._cursor).length)
+            self._radius = self.radius_at(context, coords)
             self.start_stroke(context)
         except snow.ShakerError as error:
             self.report({'WARNING'}, str(error))
@@ -266,6 +280,19 @@ class SnowBrush:
         self._workspace.status_text_set("Release to apply   •   Enter Apply and turn off   •   Esc / RMB Cancel and turn off")
         self._area.tag_redraw()
         return True
+
+    def anchor(self, coords):
+        return self.pick(coords)
+
+    def radius_at(self, context, coords):
+        size = context.scene.snow_shaker.brush_radius
+        world_cursor = self._matrix @ self._cursor
+        pixel = view3d_utils.location_3d_to_region_2d(self._region, self._view, world_cursor)
+        if pixel is not None:
+            coords = pixel
+        edge = view3d_utils.region_2d_to_location_3d(
+            self._region, self._view, (coords[0] + size, coords[1]), world_cursor)
+        return max(0.0001, (self._inverse @ edge - self._cursor).length)
 
     def start_stroke(self, context):
         pass
@@ -312,6 +339,12 @@ class SnowBrush:
     def release(self, context):
         return self.apply_stroke(context)
 
+    def start_drag(self, context, event):
+        return {'RUNNING_MODAL'} if self.begin(context, event.mouse_x, event.mouse_y) else {'CANCELLED'}
+
+    def end_drag(self, context):
+        return self.release(context)
+
     def apply_stroke(self, context):
         try:
             with wait_cursor(context.window):
@@ -331,7 +364,7 @@ class SnowBrush:
         if event.value == 'PRESS' and event.type in interaction.EXIT_KEYS:
             if mode is not None:
                 mode.stop()
-            if event.type in interaction.CONFIRM_KEYS and self._painting:
+            if event.type in interaction.CONFIRM_KEYS and (self._painting or self.persistent_session):
                 self._painting = False
                 return self.release(context)
             self.cancel(context)
@@ -340,15 +373,17 @@ class SnowBrush:
             self.cancel(context)
             return {'CANCELLED'}
         if not self._painting and event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-            return {'RUNNING_MODAL'} if self.begin(context, event.mouse_x, event.mouse_y) else {'CANCELLED'}
+            return self.start_drag(context, event)
         released = event.type == 'LEFTMOUSE' and event.value == 'RELEASE'
         if self._painting and (released or event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}):
+            if mode is not None:
+                mode.track_pointer(event)
             self._cursor = self.pick(self.mouse_position(event.mouse_x, event.mouse_y))
             self.paint()
             self._area.tag_redraw()
             if released:
                 self._painting = False
-                return self.release(context)
+                return self.end_drag(context)
             return {'RUNNING_MODAL'}
         return {'PASS_THROUGH'}
 
@@ -384,11 +419,12 @@ class SnowfallBrush(SnowBrush):
                 self._separate = False
         return grid_radius
 
-    def commit_deposits(self, context, additions):
+    def commit_deposits(self, context, additions, *, amount_limit=3.2):
         if not additions:
             raise snow.ShakerError("No snow landed. Aim at an upward-facing surface")
         obj = self._merge_target
         if obj is None:
+            snow.fill_supported_gaps(additions, self._tree, self._cell, SNOW_SLOPE, self._landing_frame)
             preview_from_hits(context, additions, self._cell, self._depth, 1)
             if self._separate:
                 self.report({'INFO'}, "Started a new preview because the selected snow grid is tilted or scaled flat")
@@ -399,7 +435,9 @@ class SnowfallBrush(SnowBrush):
         cell, depth, seed = state["cell"], state["depth"], state["seed"]
         min_patch, coverage = state.get("min_patch", snow.DEFAULT_MIN_PATCH), state.get("coverage", 1.0)
         hits = snow.load_hits(state)
-        if not snow.merge_hits(hits, additions, cell):
+        added = snow.merge_hits(hits, additions, cell, amount_limit=amount_limit)
+        filled = snow.fill_supported_gaps(hits, self._tree, cell, SNOW_SLOPE, self._landing_frame, around=additions)
+        if not added and not filled:
             self.report({'INFO'}, "Snow has reached its depth limit here")
             return
         mesh = new_mesh(hits, cell, depth, seed, min_patch, coverage)
@@ -412,7 +450,7 @@ class SnowfallBrush(SnowBrush):
 class SNOWSHAKER_OT_brush_snow(SnowfallBrush, bpy.types.Operator):
     bl_idname = "snow_shaker.brush_snow"
     bl_label = "Brush Snow"
-    bl_description = "Drag or hold to sprinkle snow. Release to mesh it into the selected snow preview"
+    bl_description = "Drop particles with large flakes. Release to build or extend an editable Snow Preview"
     bl_options = {'UNDO'}
 
     def invoke(self, context, event):
@@ -476,7 +514,7 @@ class SNOWSHAKER_OT_brush_snow(SnowfallBrush, bpy.types.Operator):
             self._drawn_revision = self._simulation.revision
         flakes = billboards.upload([(*flake.position, flake.phase / (2 * pi)) for flake in self._simulation.flakes])
         billboards.draw(self._view, (self._settled_sprites, billboards.SETTLED, self._settled_sprite_size),
-                        (flakes, billboards.FALLING, self._radius * 0.053))
+                        (flakes, billboards.FALLING, self._radius * 0.082))
 
     def cancel(self, context):
         if self._timer is not None:
@@ -620,20 +658,33 @@ class LiveBrush(SnowBrush):
 
     def invoke(self, context, event):
         self._worker = self._handler = self._timer = None
+        self._area_handler = None
         self._grain_sprites = None
         self._ending = self._closed = self._moved = False
         return super().invoke(context, event)
 
     def start_worker(self, context, frame):
         self._worker = live.Worker(self._patch)
+        self._area_frame = frame.copy()
         self._world_matrix = np.asarray(frame, dtype=np.float32)
         scale = max(col.length for col in frame.col[:2])
         self._sprite_size = self._cell * scale * 0.40
         self._positions = []
         self._manager = context.window_manager
         self._handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_grains, (), 'WINDOW', 'POST_VIEW')
+        self._area_handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_area, (), 'WINDOW', 'POST_PIXEL')
         self._timer = self._manager.event_timer_add(1 / 45, window=context.window)
         LIVE_STROKES.add(self)
+
+    def draw_area(self):
+        context = bpy.context
+        if context.area == self._area and context.region == self._region:
+            patch = self._patch
+            width = patch.domain / patch.scale
+            frame = self._area_frame
+            corners = [frame @ Vector((patch.x0 + x * width, patch.y0 + y * width, patch.center.z))
+                       for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]
+            interaction.draw_simulation_area(self._region, context.region_data, frame @ patch.center, corners)
 
     def release(self, context):
         if not self._moved:
@@ -690,6 +741,8 @@ class LiveBrush(SnowBrush):
             self._manager.event_timer_remove(self._timer)
         if self._handler is not None:
             bpy.types.SpaceView3D.draw_handler_remove(self._handler, 'WINDOW')
+        if self._area_handler is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(self._area_handler, 'WINDOW')
         self._grain_sprites = None
         if self._worker is not None:
             self._worker.close()
@@ -699,34 +752,97 @@ class LiveBrush(SnowBrush):
 class SNOWSHAKER_OT_live_shovel(LiveBrush, ShovelBrush, bpy.types.Operator):
     bl_idname = "snow_shaker.live_shovel"
     bl_label = "Live Shovel"
-    bl_description = "Push a local patch of snow with Nebula and release to rebuild the Snow Preview"
+    bl_description = "Simulate and push a local patch of snow. Press Enter or click Live Shovel again to apply"
     bl_options = {'UNDO'}
     brush_mode = 'LIVE_SHOVEL'
+    persistent_session = True
 
     def invoke(self, context, event):
         self._original = self._draft = None
-        return super().invoke(context, event)
+        self._park = None
+        self._pushed = False
+        result = super().invoke(context, event)
+        self._painting = False
+        if result == {'RUNNING_MODAL'} and self._mode is not None:
+            self._mode.session = self
+            self._mode.show_status()
+        return result
+
+    def initial_pointer(self, event):
+        x, y = interaction.viewport_center(self._area, self._region)
+        return self._region.x + x, self._region.y + y
+
+    def anchor(self, coords):
+        cursor = self.pick(coords)
+        if cursor is not None:
+            return cursor
+        center = sum((Vector(corner) for corner in self._object.bound_box), Vector()) / 8
+        point = view3d_utils.region_2d_to_location_3d(self._region, self._view, coords, self._matrix @ center)
+        return self._tree.find_nearest(self._inverse @ point)[0]
 
     def start_stroke(self, context):
         obj = self._object
         record = obj[snow.PREVIEW]
         self._stored_depth = record["depth"]
         modifier = obj.modifiers.get(snow.SMOOTH)
-        depth = surface.modifier_input(modifier, "Snow Depth").value if surface.is_surface(modifier) else self._stored_depth
+        self._effective_depth = (surface.modifier_input(modifier, "Snow Depth").value
+                                 if surface.is_surface(modifier) else self._stored_depth)
         with wait_cursor(context.window):
-            self._patch = live.Patch(context, obj, self._cursor, self._radius, depth)
+            self._patch = live.Patch(context, obj, self._cursor, self._radius, self._effective_depth)
             self.start_worker(context, self._matrix)
         self._goal = self._patch.start
+        self._blade_width = self._patch.blade_size[0]
+        self._moved = True
+
+    def start_drag(self, context, event):
+        if (event.shift or event.ctrl or event.alt or event.oskey
+                or (self._mode is not None and self._mode.canvas_region(event.mouse_x, event.mouse_y) is None)):
+            return {'PASS_THROUGH'}
+        if self._mode is not None:
+            self._mode.track_pointer(event)
+        coords = self.mouse_position(event.mouse_x, event.mouse_y)
+        self._cursor = self.pick(coords)
+        if self._cursor is None:
+            return {'PASS_THROUGH'}
+        radius = self.radius_at(context, coords)
+        if not self._patch.contains(self._cursor):
+            if self._pushed:
+                self.report({'INFO'}, "Start the drag inside the outlined simulation area")
+                return {'RUNNING_MODAL'}
+            try:
+                with wait_cursor(context.window):
+                    center = self.anchor(interaction.viewport_center(self._area, self._region))
+                    patch = live.Patch(context, self._object, self._cursor, radius, self._effective_depth, center=center)
+                    worker = live.Worker(patch)
+            except snow.ShakerError as error:
+                self.report({'WARNING'}, str(error))
+                return {'RUNNING_MODAL'}
+            self.restore()
+            self._worker.close()
+            self._patch, self._worker = patch, worker
+            self._grain_sprites = None
+        self._park = self._goal = self._patch.target(self._cursor)
+        self._blade_width = max(radius, self._cell * 0.76) * self._patch.scale * live.SHOVEL_WIDTH_FRACTION
+        self._painting = True
+        return {'RUNNING_MODAL'}
+
+    def end_drag(self, context):
+        return {'RUNNING_MODAL'}
 
     def paint(self):
         if self._cursor is not None:
             target = self._patch.target(self._cursor)
-            if self._moved or sum((x - y)**2 for x, y in zip(target, self._patch.start)) > 0.018**2:
-                self._moved = True
+            if sum((x - y)**2 for x, y in zip(target, self._goal)) > 0.018**2:
+                self._pushed = True
                 self._goal = target
 
     def step_worker(self):
-        self._worker.send(live.SETTLE if self._ending else live.PUSH, self._goal)
+        if self._park is not None:
+            self._worker.send(live.PARK, self._park)
+            self._park = None
+        else:
+            command = live.SETTLE if self._ending else (live.PUSH if self._pushed else live.STEP)
+            self._worker.send(command, self._goal, blade_width=self._blade_width)
 
     def preview_grains(self):
         if self._draft is None:
@@ -749,20 +865,40 @@ class SNOWSHAKER_OT_live_shovel(LiveBrush, ShovelBrush, bpy.types.Operator):
 
     def restore(self):
         if self._draft is not None:
-            if self._object.data == self._draft:
-                self._object.data = self._original
+            try:
+                if self._object.data == self._draft:
+                    self._object.data = self._original
+            except ReferenceError:
+                pass
             if self._draft.users == 0:
                 bpy.data.meshes.remove(self._draft)
             self._draft = self._original = None
 
     def cancel(self, context):
         self.restore()
+        mode = interaction.active_mode(context)
+        if mode is not None and mode is self._mode and mode.session is self:
+            mode.session = None
+            if mode.mode == self.brush_mode:
+                mode.stop()
         super().cancel(context)
 
     def finish(self, context):
+        try:
+            valid = is_preview(self._object) and self._object.matrix_world == self._matrix
+        except ReferenceError:
+            valid = False
+        if not valid or (self._draft is not None and self._object.data != self._draft):
+            raise snow.ShakerError("The Snow Preview changed during the live shovel session")
         self.restore()
         patch = self._patch
-        patch.deposit(self._positions)
+        placed = patch.deposit(self._positions)
+        try:
+            tree, _ = snow.scene_geometry(context, False)
+        except snow.ShakerError:
+            tree = None
+        if tree is not None:
+            snow.fill_supported_gaps(patch.hits, tree, patch.cell, SNOW_SLOPE, self._matrix, around=placed)
         args = (patch.hits, patch.cell, self._stored_depth, patch.seed, patch.min_patch, patch.coverage)
         mesh = new_mesh(*args)
         if mesh is None:
@@ -787,9 +923,10 @@ class SNOWSHAKER_OT_live_snowfall(LiveBrush, SnowfallBrush, bpy.types.Operator):
             if surface.is_surface(modifier):
                 depth = max(0.00005, surface.modifier_input(modifier, "Snow Depth").value)
         self._falling_sprites = None
+        center = self.pick(interaction.viewport_center(self._area, self._region))
         with wait_cursor(context.window):
             self._patch = live.SnowfallPatch(self._tree, self._landing_frame, self._cursor, radius,
-                                            self._cell, depth, SNOW_SLOPE, existing)
+                                            self._cell, depth, SNOW_SLOPE, existing, center=center)
             self._field = np.frombuffer(self._patch.terrain, dtype='<f4').reshape(live.RESOLUTION, live.RESOLUTION)
             self._emit_count = min(72, max(12, int(0.39 * (self._patch.radius / self._cell)**2)))
             self.start_worker(context, self._landing_frame)
@@ -823,7 +960,7 @@ class SNOWSHAKER_OT_live_snowfall(LiveBrush, SnowfallBrush, bpy.types.Operator):
                             (self._falling_sprites, billboards.FALLING, self._radius * 0.053))
 
     def finish(self, context):
-        self.commit_deposits(context, self._patch.deposits(self._positions))
+        self.commit_deposits(context, self._patch.deposits(self._positions), amount_limit=None)
 
     def cancel(self, context):
         self._falling_sprites = None
@@ -843,6 +980,10 @@ class SNOWSHAKER_OT_adjust_preview(bpy.types.Operator):
     coverage: FloatProperty(
         name="Retained Coverage", description="How much of the original deposited footprint to keep",
         default=1.0, min=0.0, max=1.0, subtype='FACTOR',
+    )
+    fill_gaps: BoolProperty(
+        name="Fill Gaps & Round Edges", description="Rebuild the mesh and close small gaps where a surface supports the snow",
+        options={'SKIP_SAVE'},
     )
     min_patch: IntProperty(
         name="Min Patch Size", description="Minimum number of connected grains in a patch of snow",
@@ -866,6 +1007,7 @@ class SNOWSHAKER_OT_adjust_preview(bpy.types.Operator):
         self.min_patch, self.coverage = state.get("min_patch", 1), state.get("coverage", 1.0)
         modifier = obj.modifiers.get(snow.SMOOTH)
         if surface.is_surface(modifier):
+            self.depth = surface.modifier_input(modifier, "Snow Depth").value
             self.smoothing = surface.modifier_input(modifier, "Smoothing").value
         else:
             self.smoothing = modifier.levels if modifier is not None else 0
@@ -877,6 +1019,9 @@ class SNOWSHAKER_OT_adjust_preview(bpy.types.Operator):
         layout.use_property_decorate = False
         layout.prop(self, "depth")
         layout.prop(self, "coverage")
+        fill_row = layout.row()
+        fill_row.use_property_split = False
+        fill_row.prop(self, "fill_gaps")
         row = layout.row()
         row.use_property_split = False
         row.prop(self, "advanced", icon='TRIA_DOWN' if self.advanced else 'TRIA_RIGHT', emboss=False)
@@ -891,7 +1036,13 @@ class SNOWSHAKER_OT_adjust_preview(bpy.types.Operator):
         before = (state["depth"], state["seed"], state.get("min_patch", 1), state.get("coverage", 1.0))
         after = (self.depth, self.seed, self.min_patch, self.coverage)
         with wait_cursor(context.window):
-            if after != before:
+            if self.fill_gaps:
+                try:
+                    tree, _ = snow.scene_geometry(context, False)
+                except snow.ShakerError:
+                    tree = None
+                rebuild_preview(obj, *after, gap_tree=tree)
+            elif after != before:
                 if before[1:] == after[1:] and surface.is_surface(obj.modifiers.get(snow.SMOOTH)):
                     state["depth"] = self.depth
                     set_surface_depth(obj, self.depth)
@@ -961,7 +1112,9 @@ class SNOWSHAKER_OT_bake_snow(bpy.types.Operator):
                         if obj.data.users > 1:
                             obj.data = obj.data.copy()
                         modifier = obj.modifiers.get(snow.SMOOTH)
-                        if surface.removes_bottom(modifier):
+                        if surface.is_surface(modifier) and (
+                            surface.removes_bottom(modifier) or surface.has_multiple_shells(obj.data)
+                        ):
                             apply_snow_modifier(modifier)
                             modifier = None
                         bpy.ops.object.mode_set(mode='EDIT')

@@ -82,15 +82,15 @@ struct Input {
     float startX, startZ;
 };
 
-enum Request : uint32_t { STEP, PUSH, SETTLE, EMIT };
+enum Request : uint32_t { STEP, PUSH, SETTLE, EMIT, PARK };
 
 struct Command {
     uint32_t type, grainCount;
-    float x, z;
+    float x, z, bladeWidth;
 };
 
 void run(HeadlessCtx& ctx, std::istream& source) {
-    static_assert(sizeof(glm::vec4) == 16 && sizeof(Input) == 24 && sizeof(Command) == 16);
+    static_assert(sizeof(glm::vec4) == 16 && sizeof(Input) == 24 && sizeof(Command) == 20);
     uint32_t count;
     read(source, &count);
     Input input;
@@ -119,8 +119,8 @@ void run(HeadlessCtx& ctx, std::istream& source) {
     snow.lambda = calcLambda(5e4f, 0.3f);
     snow.rho0 = 300.0f;
     snow.model = uint32_t(MaterialModel::DRUCKER_PRAGER);
-    snow.M_friction = 0.40f;
-    snow.q_cohesion = 500.0f;
+    snow.M_friction = snowfall ? 0.94f : 0.78f;
+    snow.q_cohesion = snowfall ? 1600.0f : 1000.0f;
     engine.setMaterials({snow});
     const glm::vec4 fallingVelocity(0.0f, -0.65f, 0.0f, 0.0f);
     if (count)
@@ -130,7 +130,7 @@ void run(HeadlessCtx& ctx, std::istream& source) {
     auto fieldIndex = engine.uploadColliderMeshSDF(field);
     ColliderSet floor;
     const glm::quat identity(1, 0, 0, 0);
-    floor.addMeshSDF(fieldIndex, field, {}, identity, {}, {}, 0.0f, 0.65f);
+    floor.addMeshSDF(fieldIndex, field, {}, identity, {}, {}, 0.0f, snowfall ? 1.95f : 1.55f);
 
     glm::vec2 blade(input.startX, input.startZ);
     int settled = 0;
@@ -138,7 +138,8 @@ void run(HeadlessCtx& ctx, std::istream& source) {
     Command request;
     while (std::cin.read(reinterpret_cast<char*>(&request), sizeof(request))) {
         const bool emit = request.type == EMIT && snowfall;
-        if (request.type > (snowfall ? EMIT : SETTLE) || !std::isfinite(request.x) || !std::isfinite(request.z)
+        if (request.type > PARK || (request.type == PARK && snowfall) || (request.type == EMIT && !snowfall)
+                || !std::isfinite(request.x) || !std::isfinite(request.z) || !std::isfinite(request.bladeWidth)
                 || request.grainCount > maxEmission || (request.grainCount && !emit))
             throw std::runtime_error("Invalid snow simulation command");
         if (request.grainCount) {
@@ -149,21 +150,24 @@ void run(HeadlessCtx& ctx, std::istream& source) {
             particles.resize(count);
         }
         glm::vec2 goal = glm::clamp(glm::vec2(request.x, request.z), glm::vec2(0.15f), glm::vec2(domain - 0.15f));
+        if (request.type == PARK) blade = goal;
+        const float width = request.bladeWidth > 0
+            ? std::clamp(request.bladeWidth, 0.04f, domain * 0.18f) : input.bladeWidth;
         const int steps = request.type == SETTLE ? (snowfall ? 6 : 3) : 2;
         for (int step = 0; count && step < steps; ++step) {
             glm::vec2 motion = goal - blade;
             float distance = glm::length(motion);
             ColliderSet colliders = floor;
-            if (!snowfall && request.type != STEP && distance > 0.005f) {
+            if (!snowfall && (request.type == PUSH || request.type == SETTLE) && distance > 0.005f) {
                 glm::vec2 direction = motion / distance;
-                glm::vec2 change = direction * std::min(distance, 0.021f);
+                glm::vec2 change = direction * std::min(distance, 0.024f);
                 float previous = terrain.at(blade.x, blade.y);
                 blade += change;
                 float ground = terrain.at(blade.x, blade.y);
                 float yaw = std::atan2(-direction.y, direction.x);
                 auto rotation = glm::angleAxis(yaw, glm::vec3(0, 1, 0));
-                colliders.addBox({blade.x, ground + input.bladeHeight - 0.012f, blade.y},
-                    {0.037f, input.bladeHeight, input.bladeWidth}, 0.0f, 0.45f,
+                colliders.addBox({blade.x, ground + input.bladeHeight - 0.026f, blade.y},
+                    {0.043f, input.bladeHeight, width}, 0.0f, 0.45f,
                     {change.x / dt, std::clamp((ground - previous) / dt, -2.0f, 2.0f), change.y / dt}, rotation);
                 settled = 0;
             } else if (request.type == SETTLE) {

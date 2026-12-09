@@ -1,6 +1,7 @@
 """Verify the installed ZIP in a clean Blender 5.3 session."""
 
 import importlib
+from sys import modules
 from collections import Counter
 from math import radians
 from types import SimpleNamespace
@@ -9,13 +10,23 @@ import addon_utils
 import bmesh
 import bpy
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 
 MODULE = "bl_ext.user_default.snow_shaker"
 assert bpy.app.version[:2] == (5, 3), bpy.app.version_string
 assert addon_utils.enable(MODULE, default_set=False, persistent=True)
 addon = importlib.import_module(MODULE)
+addon_utils.disable(MODULE, default_set=False)
+del addon.snow.fill_supported_gaps
+del modules[MODULE]
+assert addon_utils.enable(MODULE, default_set=False, persistent=True)
+addon = importlib.import_module(MODULE)
 snow = addon.snow
+assert callable(snow.fill_supported_gaps), "Reinstall reused the stale snow module"
+print("Add-on re-enable refreshed the cached snow module")
+center = addon.live.fit_patch_center(Vector((-3, 2, 1)), Vector((2, 0, 0)), 4.0, 0.8, 0.12)
+assert abs(center.x - 1.47) < 1e-5 and abs(center.y - 0.53) < 1e-5 and abs(center.z - 0.8) < 1e-5
 
 
 def slab(name, x, y, z, width, length):
@@ -32,6 +43,27 @@ def assert_manifold(mesh):
         bm.from_mesh(mesh)
         assert bm.faces and all(e.is_manifold and e.is_contiguous for e in bm.edges)
         assert all(v.is_manifold for v in bm.verts)
+    finally:
+        bm.free()
+
+
+def connected_parts(mesh):
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        remaining = set(bm.verts)
+        count = 0
+        while remaining:
+            count += 1
+            visit = [remaining.pop()]
+            while visit:
+                vert = visit.pop()
+                for edge in vert.link_edges:
+                    other = edge.other_vert(vert)
+                    if other in remaining:
+                        remaining.remove(other)
+                        visit.append(other)
+        return count
     finally:
         bm.free()
 
@@ -136,7 +168,8 @@ contact_mesh = legacy.data
 modifier = legacy.modifiers[snow.SMOOTH]
 assert addon.surface.is_surface(modifier)
 prev_height = max(v.co.z for v in legacy.evaluated_get(context.evaluated_depsgraph_get()).data.vertices)
-assert bpy.ops.snow_shaker.adjust_preview(depth=0.25, min_patch=3, coverage=1, seed=1, smoothing=1) == {'FINISHED'}
+assert bpy.ops.snow_shaker.adjust_preview(
+    depth=0.25, min_patch=snow.DEFAULT_MIN_PATCH, coverage=1, seed=1, smoothing=1) == {'FINISHED'}
 context.view_layer.update()
 assert legacy.data == contact_mesh
 assert max(v.co.z for v in legacy.evaluated_get(context.evaluated_depsgraph_get()).data.vertices) > prev_height
@@ -201,3 +234,99 @@ for obj, original_count in zip(previews, smoothing_counts, strict=True):
     assert area["mapped"] >= len(obj.data.polygons) * 0.995, area
     assert_manifold(obj.data)
 print("Baked subdivision, manifold geometry, packed UVs, and selection restoration passed")
+
+
+gap_cell = 0.20
+gap_hits = {(i, j): [snow.Hit(0, 0, 0, 1)] for i in range(-5, 5) for j in range(-3, 4)
+            if i != -1}
+gap_hits[-1, 0] = [snow.Hit(0, 0, 0, 1, 0.0)]
+gap_hits[10, 0] = [snow.Hit(0, 0, 0, 1)]
+gap_hits[11, 1] = [snow.Hit(0, 0, 0, 1)]
+old_preview = addon.preview_from_hits(context, gap_hits, gap_cell, settings.depth, 1)
+assert (-1, 1) not in snow.load_hits(old_preview[snow.PREVIEW])
+assert bpy.ops.snow_shaker.adjust_preview(
+    depth=settings.depth, seed=1, min_patch=3, coverage=1, smoothing=1, fill_gaps=True) == {'FINISHED'}
+updated = snow.load_hits(old_preview[snow.PREVIEW])
+assert all(updated[-1, j][0].amount > 0 for j in (-3, -2, -1, 1, 2, 3))
+assert updated[-1, 0][0].amount == 0
+assert (10, 1) not in updated and (11, 0) not in updated, "Two loose deposits should stay separate"
+assert_manifold(old_preview.data)
+
+platforms = BVHTree.FromPolygons(
+    [(-2, -1, 0), (-0.2, -1, 0), (-0.2, 1, 0), (-2, 1, 0),
+     (0.0, -1, 0), (2, -1, 0), (2, 1, 0), (0.0, 1, 0)], [(0, 1, 2, 3), (4, 5, 6, 7)])
+unbridged = {(i, j): [snow.Hit(0, 0, 0, 1)] for i in range(-5, 5) for j in range(-3, 4) if i != -1}
+assert snow.fill_supported_gaps(unbridged, platforms, gap_cell, radians(74)) == 0
+
+seam = {(i, j): [snow.Hit(0, 0, 0, 1)] for i in range(-5, 5) for j in range(-3, 4)
+        if i not in {-1, 0}}
+seam[-1, 0] = [snow.Hit(0, 0, 0, 1, 0.0)]
+snow.fill_supported_gaps(seam, brush_tree, gap_cell, radians(74))
+assert all(seam[i, j][0].amount > 0 for i in (-1, 0) for j in (-3, -2, -1, 1, 2, 3))
+assert seam[-1, 0][0].amount == 0, "A wider fill reopened a shoveled section"
+seam_preview = addon.preview_from_hits(context, seam, gap_cell, settings.depth, 1)
+assert_manifold(seam_preview.data)
+
+rim = snow.round_rim([(0, 0, 0), (1, 1, 0), (2, 1, 1), (3, 0, 1)],
+                     [(0, 1), (1, 2), (2, 3), (3, 0)], 1.0)
+assert 0.17 < rim[0].x < 0.30 and 0.17 < rim[0].y < 0.30
+
+shoveled_hits = {(i, j): [snow.Hit(0, 0, 0, 1, float(not (2 <= i <= 4 and 2 <= j <= 4)))]
+                 for i in range(7) for j in range(7)}
+vertices, faces, _ = snow.snow_mesh(shoveled_hits, gap_cell, settings.depth, 1)
+shell = BVHTree.FromPolygons(vertices, faces)
+assert shell.ray_cast((0.7, 0.7, 0.4), snow.DOWN)[0] is None
+assert shell.ray_cast((0.25, 0.7, 0.4), snow.DOWN)[0] is not None
+print("Supported gaps filled, isolated samples suppressed, and rounded shovel opening preserved")
+
+
+def stepped_snow(height):
+    return {(i, j): [snow.Hit(0 if i < 0 else height, 0, 0, 1)]
+            for i in range(-4, 4) for j in range(-3, 3)}
+
+
+contact = addon.preview_from_hits(context, stepped_snow(0.15), 0.12, 0.26, 1)
+assert_manifold(contact.data)
+assert connected_parts(contact.data) == 1, "Overlapping snow across a step should share topology"
+assert bpy.ops.snow_shaker.bake_snow() == {'FINISHED'}
+assert connected_parts(contact.data) == 1 and contact.data.uv_layers.active
+assert_manifold(contact.data)
+
+gap = addon.preview_from_hits(context, stepped_snow(0.45), 0.12, 0.26, 1)
+assert connected_parts(gap.data) == 2, "A real height gap should leave separate shells"
+assert_manifold(gap.data)
+
+adjustable_contact = addon.preview_from_hits(context, stepped_snow(0.15), 0.12, 0.07, 1)
+raw_contact = adjustable_contact.data
+assert connected_parts(raw_contact) == 2
+assert bpy.ops.snow_shaker.adjust_preview(
+    depth=0.26, min_patch=snow.DEFAULT_MIN_PATCH, coverage=1, seed=1, smoothing=1) == {'FINISHED'}
+context.view_layer.update()
+evaluated_contact = adjustable_contact.evaluated_get(context.evaluated_depsgraph_get()).data
+assert adjustable_contact.data == raw_contact
+assert connected_parts(evaluated_contact) == 1, "The modifier should fuse contact created by changing depth"
+assert_manifold(evaluated_contact)
+assert bpy.ops.snow_shaker.bake_snow() == {'FINISHED'}
+assert connected_parts(adjustable_contact.data) == 1 and adjustable_contact.data.uv_layers.active
+assert_manifold(adjustable_contact.data)
+
+open_preview = addon.preview_from_hits(context, stepped_snow(0.15), 0.12, 0.07, 1)
+bm = bmesh.new()
+bm.from_mesh(open_preview.data)
+bmesh.ops.delete(bm, geom=[next(iter(bm.faces))], context='FACES_ONLY')
+bm.to_mesh(open_preview.data)
+bm.free()
+addon.set_smoothing(open_preview, 0)
+addon.set_surface_depth(open_preview, 0.26)
+context.view_layer.update()
+evaluated_open = open_preview.evaluated_get(context.evaluated_depsgraph_get()).data
+assert len(evaluated_open.polygons) == len(open_preview.data.polygons)
+assert connected_parts(evaluated_open) == 2, "Open user-edited shells should stay editable"
+
+stack = {(i, j): [snow.Hit(z, 0, 0, 1) for z in (0.0, 0.14, 0.65)]
+         for i in range(-3, 3) for j in range(-3, 3)}
+stacked = addon.preview_from_hits(context, stack, 0.12, 0.26, 1)
+assert connected_parts(stacked.data) == 2, "Only the overlapping layers should become one shell"
+assert all(hit.visible for layers in snow.load_hits(stacked[snow.PREVIEW]).values() for hit in layers)
+assert_manifold(stacked.data)
+print("Touching snow contacts fused into manifold editable shells across steps and stacked layers")

@@ -30,6 +30,20 @@ set_property(TARGET snow_shaker_nebula PROPERTY MSVC_RUNTIME_LIBRARY "MultiThrea
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SHADER_SOURCE}/mpm_grid_update.comp")
 file(READ "${SHADER_SOURCE}/mpm_grid_update.comp" grid)
 string(REPLACE "// FORCE_AUTOGEN_BEGIN" "v.y -= 9.8 * pc.dt;" grid "${grid}")
+# Coulomb contact needs inward motion. Dampen residual sliding in the narrow contact layer too.
+string(REPLACE "      if(sdf <= band) {" [=[
+      if (ctype == COLL_MESH_SDF) {
+        bool pushing = pc.colliderCount > 1u;
+        float contact = 1.0 - smoothstep(0.0, (pushing ? 2.0 : 2.8) * pc.cellSize, sdf);
+        vec3 relative = v - vColl;
+        float normalSpeed = dot(relative, col_n);
+        vec3 tangent = relative - normalSpeed * col_n;
+        v -= tangent * (1.0 - exp(-(pushing ? 64.0 : 145.0) * contact * pc.dt));
+        if (!pushing)
+          v -= min(0.0, normalSpeed) * col_n * (1.0 - exp(-24.0 * contact * pc.dt));
+      }
+      if(sdf <= band) {
+]=] grid "${grid}")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shaders")
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/mpm_grid_update.comp" CONTENT "${grid}")
 file(GLOB includes CONFIGURE_DEPENDS "${SHADER_SOURCE}/*.glsl")

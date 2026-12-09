@@ -34,8 +34,9 @@ def check_viewport():
     area.tag_redraw()
     yield
 
-    x = region.x + region.width // 2
-    y = region.y + region.height // 2
+    focus_x, focus_y = addon.interaction.viewport_center(area, region)
+    x = region.x + round(focus_x)
+    y = region.y + round(focus_y)
 
     def toggle(mode, expected='RUNNING_MODAL'):
         with bpy.context.temp_override(window=window, area=area, region=sidebar):
@@ -50,6 +51,11 @@ def check_viewport():
 
     def press(key, x_offset=0):
         window.event_simulate(type=key, value='PRESS', x=x + x_offset, y=y)
+
+    def assert_viewport_center(stroke):
+        actual = view3d_utils.location_3d_to_region_2d(region, view, stroke._area_frame @ stroke._patch.center)
+        expected = Vector(addon.interaction.viewport_center(area, region))
+        assert actual is not None and (actual - expected).length < 2.0, (actual, expected)
 
     def drag(offset=0):
         window.event_simulate(type='LEFTMOUSE', value='PRESS', x=x + offset, y=y)
@@ -214,6 +220,7 @@ def check_viewport():
                 break
             yield
         assert stroke is not None and stroke._falling_sprites and stroke._grain_sprites
+        assert_viewport_center(stroke)
         assert len(stroke._positions) > len(stroke._patch.particles), "Nebula did not emit additional flakes"
         assert snow_count() == initial_count, "Live Snowfall built a mesh before release"
         press('RIGHTMOUSE')
@@ -239,6 +246,13 @@ def check_viewport():
         heights = [hit.z for column in landings.values() for hit in column if hit.visible]
         assert min(heights) < roof_height * 0.1 and max(heights) > roof_height * 0.9, heights
 
+        state = live_preview[addon.snow.PREVIEW]
+        for column in landings.values():
+            for hit in column:
+                if hit.visible:
+                    hit.amount = 3.35
+        args = (landings, state["cell"], state["depth"], state["seed"], state["min_patch"], state["coverage"])
+        addon.replace_preview_mesh(live_preview, addon.new_mesh(*args), addon.snow.store_hits(*args))
         old = live_preview.data
         drag(offset=33)
         for _ in range(6):
@@ -250,12 +264,16 @@ def check_viewport():
             yield
         check_mode(None)
         assert live_preview.data != old and snow_count() == initial_count + 1
+        piled = addon.snow.load_hits(live_preview[addon.snow.PREVIEW])
+        assert any(hit.amount > 3.45 for key, layers in piled.items() for hit in layers
+                   if any(abs(hit.z - old_hit.z) < args[1] * 0.45 and old_hit.amount > 3.2
+                          for old_hit in landings.get(key, ()))), "Live Snowfall stopped at the old thickness cap"
         release(offset=33)
         yield
         with bpy.context.temp_override(window=window, area=area, region=region):
             assert bpy.ops.snow_shaker.bake_snow() == {'FINISHED'}
         assert live_preview.data.uv_layers.active
-        print("PASS: Nebula snowfall emission, roof and ground landings, cancel, merge, and UV bake", flush=True)
+        print("PASS: Nebula snowfall emission, roof and ground landings, repeat buildup, cancel, and UV bake", flush=True)
         live_preview.hide_set(True)
         roof.hide_set(True)
 
@@ -281,16 +299,38 @@ def check_viewport():
             window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 72, y=y)
 
         toggle('LIVE_SHOVEL')
-        wide_drag()
+        stroke, = addon.LIVE_STROKES
+        assert_viewport_center(stroke)
+        first_center = stroke._patch.center.copy()
         for _ in range(32):
             if preview.data != original_mesh:
                 break
             yield
-        assert preview.data != original_mesh, "Live Shovel did not show an in-progress cut"
+        assert preview.data != original_mesh, "Live Shovel did not simulate as soon as it was enabled"
         assert addon.LIVE_STROKES and list(preview[addon.snow.PREVIEW]["hits"]) == initial
+        press('F')
+        yield
+        assert any("radial_control" in op.bl_idname.lower() for op in window.modal_operators)
+        press('LEFTMOUSE')
+        yield
+        window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x, y=y)
+        yield
+        check_mode('LIVE_SHOVEL')
+        wide_drag()
+        yield
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            mode = addon.interaction.active_mode(bpy.context)
+        assert mode.pointer == (x + 72, y), "Live Shovel brush ring did not follow the drag"
+        assert (stroke._patch.center - first_center).length < 0.001
+        window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x + 72, y=y)
+        yield
+        worker = stroke._worker
+        sent = worker.sent
         for _ in range(3):
             yield
-        stroke, = addon.LIVE_STROKES
+        assert addon.LIVE_STROKES == {stroke} and stroke._worker is worker and not stroke._ending
+        assert worker.sent > sent, "Simulation stopped stepping after mouse release"
+        assert not stroke._painting
         assert stroke._grain_sprites[1] == len(stroke._positions) and stroke._positions != stroke._patch.particles
         press('RIGHTMOUSE')
         yield
@@ -300,29 +340,62 @@ def check_viewport():
         window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x + 72, y=y)
         yield
 
+        view.view_location.x += 0.30
+        area.tag_redraw()
+        yield
+
         toggle('LIVE_SHOVEL')
+        stroke, = addon.LIVE_STROKES
+        assert_viewport_center(stroke)
+        assert stroke._patch.center.x - first_center.x > 0.24
         wide_drag()
         yield
         window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x + 72, y=y)
+        for _ in range(6):
+            yield
+        assert addon.LIVE_STROKES and list(preview[addon.snow.PREVIEW]["hits"]) == initial
+        check_mode('LIVE_SHOVEL')
+        press('RET')
         for _ in range(40):
             if not addon.LIVE_STROKES:
                 break
             yield
-        assert not addon.LIVE_STROKES and preview.data != original_mesh, "Live Shovel did not commit on release"
+        assert not addon.LIVE_STROKES and preview.data != original_mesh, "Live Shovel did not commit on Enter"
         settled = list(preview[addon.snow.PREVIEW]["hits"])
-        assert settled != initial and min(settled[6::7]) < 0.3 and max(settled[6::7]) > 1.15, (
-            min(settled[6::7]), max(settled[6::7]))
+        amounts = settled[6::7]
+        assert settled != initial and sum(amount < 0.5 for amount in amounts) >= 3 and max(amounts) > 1.15, (
+            sorted(amounts)[:8], max(amounts))
         assert preview.modifiers.get(addon.snow.SMOOTH).type == 'NODES'
-        check_mode('LIVE_SHOVEL')
-        miss = list(preview[addon.snow.PREVIEW]["hits"])
-        press('RET')
+        check_mode(None)
+
+        before_button = preview.data
+        view.view_perspective = 'PERSP'
+        area.tag_redraw()
+        yield
+        toggle('LIVE_SHOVEL')
+        stroke, = addon.LIVE_STROKES
+        assert_viewport_center(stroke)
+        worker = stroke._worker
+        for dy in (-24, 24):
+            window.event_simulate(type='LEFTMOUSE', value='PRESS', x=x - 15, y=y + dy)
+            window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 28, y=y + dy)
+            yield
+            window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x + 28, y=y + dy)
+            yield
+            assert addon.LIVE_STROKES == {stroke} and stroke._worker is worker and not stroke._ending
+        toggle('LIVE_SHOVEL', 'FINISHED')
+        assert stroke._ending
+        for _ in range(40):
+            if not addon.LIVE_STROKES:
+                break
+            yield
         yield
         check_mode(None)
-        assert list(preview[addon.snow.PREVIEW]["hits"]) == miss
+        assert not addon.LIVE_STROKES and preview.data != before_button, "Live Shovel toggle did not commit"
         with bpy.context.temp_override(window=window, area=area, region=region):
             assert bpy.ops.snow_shaker.bake_snow() == {'FINISHED'}
         assert preview.data.uv_layers.active and addon.snow.PREVIEW not in preview
-        print("PASS: Nebula live draw, right-click restore, settling, editable preview, and UV bake", flush=True)
+        print("PASS: Live Shovel follows drags, centers from the panned viewport, and applies on Enter or toggle", flush=True)
 
 
 checks = check_viewport()

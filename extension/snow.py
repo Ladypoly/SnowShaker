@@ -3,10 +3,11 @@
 """Layered surface sampling and closed snow meshes."""
 
 from dataclasses import dataclass
+from itertools import combinations
 from math import cos, floor, pi, sin, sqrt
 from random import Random
 
-from mathutils import Vector
+from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 from mathutils.noise import noise
@@ -16,7 +17,7 @@ PREVIEW = "snow_shaker_preview"
 SMOOTH = "Snow Shaker Surface"
 MAX_COLUMNS = 100_000
 MAX_HITS = 85_000
-DEFAULT_MIN_PATCH = 3
+DEFAULT_MIN_PATCH = 5
 DOWN = Vector((0, 0, -1))
 MESH_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES'}
 
@@ -178,11 +179,191 @@ def base_depth(i, j, hit, cell, depth, seed):
     return depth * (0.90 + 0.42 * pattern) * (0.65 + 0.35 * hit.nz)
 
 
+def join_score(first, second, dx, dy, cell):
+    a = (first.nx * dx + first.ny * dy) / first.nz
+    b = (second.nx * dx + second.ny * dy) / second.nz
+    predicted = -0.5 * (a + b) * cell
+    change = second.z - first.z
+    error = abs(change - predicted)
+    if error <= 0.70 * cell and abs(change) <= max(0.85 * cell, abs(predicted) + 0.45 * cell):
+        return error + 0.2 * abs(change)
+    return None
+
+
+def fill_supported_gaps(hits, tree, cell, slope, frame=None, around=None):
+    """Close short, supported seams between deposited patches."""
+    frame = Matrix.Identity(4) if frame is None else frame
+    inverse = frame.inverted_safe()
+    normal_frame = frame.to_3x3().transposed()
+    down = frame.to_3x3() @ DOWN
+    stretch = down.length
+    if stretch < 1e-8:
+        return 0
+    direction = down / stretch
+    up = -direction
+    minimum_normal = cos(slope)
+    offsets = ((1, 0), (0, 1), (-1, 0), (0, -1))
+    tolerance = cell * 0.52
+    candidates = set()
+    for (i, j), layers in (hits if around is None else around).items():
+        active = [hit for hit in layers if hit.amount > 0]
+        for dx, dy in offsets:
+            key = i + dx, j + dy
+            existing = hits.get(key, ())
+            for hit in active:
+                z = hit.z - (hit.nx * dx + hit.ny * dy) * cell / hit.nz
+                if not any(abs(other.z - z) <= tolerance for other in existing):
+                    candidates.add(key)
+                    break
+
+    additions = {}
+    count = 0
+    remaining = MAX_HITS - sum(map(len, hits.values()))
+
+    def adjoining(key, sample):
+        i, j = key
+        return any(join_score(sample, other, dx, dy, cell) is not None
+                   for dx, dy in offsets
+                   for other in hits.get((i + dx, j + dy), ()) if other.amount > 0)
+
+    def sample_gap(key, expected, amount):
+        occupied = (*hits.get(key, ()), *additions.get(key, ()))
+        # A zero-amount deposit records snow that was cleared with the shovel.
+        if len(occupied) >= 8 or any(abs(hit.z - expected) <= tolerance for hit in occupied):
+            return None
+        i, j = key
+        origin = frame @ Vector(((i + 0.5) * cell, (j + 0.5) * cell, expected + tolerance))
+        point, normal, _, _ = tree.ray_cast(origin, direction, 2 * tolerance * stretch)
+        if point is None or normal.dot(up) < minimum_normal:
+            return None
+        z = (inverse @ point).z
+        if any(abs(hit.z - z) <= tolerance for hit in occupied):
+            return None
+        return Hit(z, *(normal_frame @ normal).normalized(), amount)
+
+    for i, j in sorted(candidates):
+        if count >= remaining:
+            break
+        layers = hits.get((i, j), ())
+        if len(layers) >= 8:
+            continue
+        neighbors = []
+        for dx, dy in offsets:
+            for hit in hits.get((i + dx, j + dy), ()):
+                if hit.amount > 0:
+                    z = hit.z + (hit.nx * dx + hit.ny * dy) * cell / hit.nz
+                    neighbors.append((dx, dy, hit, z))
+
+        for (dx, dy, a, za), (ex, ey, b, zb) in combinations(neighbors, 2):
+            if (dx, dy) == (ex, ey) or abs(za - zb) > tolerance:
+                continue
+            if count >= remaining:
+                break
+            expected = (za + zb) * 0.5
+            anchors = {(u, v) for u, v, _, z in neighbors if abs(z - expected) <= tolerance}
+            if len(anchors) < 3 and not (
+                adjoining((i + dx, j + dy), a) or adjoining((i + ex, j + ey), b)
+            ):
+                continue
+            hit = sample_gap((i, j), expected, 0.8 * min(a.amount, b.amount))
+            if hit is None:
+                continue
+            if join_score(a, hit, -dx, -dy, cell) is None or join_score(b, hit, -ex, -ey, cell) is None:
+                continue
+            additions.setdefault((i, j), []).append(hit)
+            count += 1
+
+    for i, j in sorted(candidates):
+        if count + 2 > remaining:
+            break
+        for dx, dy in ((1, 0), (0, 1)):
+            left, right = (i - dx, j - dy), (i + 2 * dx, j + 2 * dy)
+            first, second = (i, j), (i + dx, j + dy)
+            if count + 2 > remaining or right not in hits or left not in hits:
+                continue
+            for a in hits[left]:
+                if a.amount <= 0 or not adjoining(left, a):
+                    continue
+                for b in hits[right]:
+                    if b.amount <= 0 or join_score(a, b, 3 * dx, 3 * dy, cell) is None or not adjoining(right, b):
+                        continue
+                    thickness = 0.76 * min(a.amount, b.amount)
+                    step = (b.z - a.z) / 3
+                    near = sample_gap(first, a.z + step, thickness)
+                    far = sample_gap(second, b.z - step, thickness) if near is not None else None
+                    if far is None or any(join_score(u, v, dx, dy, cell) is None
+                                          for u, v in ((a, near), (near, far), (far, b))):
+                        continue
+                    additions.setdefault(first, []).append(near)
+                    additions.setdefault(second, []).append(far)
+                    count += 2
+                    if count + 2 > remaining:
+                        break
+                if count + 2 > remaining:
+                    break
+
+    # Work from one snapshot so a fill cannot spread across the surface by itself.
+    for key, layers in additions.items():
+        hits.setdefault(key, []).extend(layers)
+    return count
+
+
+def round_rim(positions, borders, cell):
+    neighbors = {}
+    for a, b in borders:
+        neighbors.setdefault(a, []).append(b)
+        neighbors.setdefault(b, []).append(a)
+    original = {row[0]: Vector(row[1:3]) for row in positions if row[0] in neighbors}
+    rim = original
+    limit = cell * 0.35
+    for _ in range(2):
+        rounded = {}
+        for index, position in rim.items():
+            adjacent = neighbors[index]
+            start = original[index]
+            if len(adjacent) != 2:
+                rounded[index] = start
+                continue
+            average = (rim[adjacent[0]] + rim[adjacent[1]]) * 0.5
+            move = position.lerp(average, 0.55) - start
+            if move.length > limit:
+                move.normalize()
+                move *= limit
+            rounded[index] = start + move
+        rim = rounded
+    return rim
+
+
+def layer_span(parts, x, y, cell, depth, *, rim=False):
+    support, top = float("inf"), float("-inf")
+    for hit, thickness in parts:
+        projected = -(hit.nx * x + hit.ny * y) / hit.nz
+        z = hit.z + min(cell * 0.8, max(-cell * 0.8, projected))
+        support = min(support, z)
+        if rim:
+            thickness *= 0.61 if thickness <= depth else 0.78
+        top = max(top, z + thickness)
+    return support, top
+
+
+def touching_edge(first, second, axis, cell, depth, sink):
+    x, y = (1 - axis) * cell * 0.5, axis * cell * 0.5
+    a, a_top = layer_span(first, x, y, cell, depth, rim=True)
+    b, b_top = layer_span(second, -x, -y, cell, depth, rim=True)
+    overlap = min(a_top, b_top) - (max(a, b) - sink)
+    if overlap >= -cell * 0.025:
+        return 2 * cell + abs(a - b)
+    return None
+
+
 def snow_mesh(hits, cell, depth, seed, min_patch=DEFAULT_MIN_PATCH, coverage=1.0):
     """Build watertight patches and record which deposits contribute to the surface."""
     deposits = []
+    cells = {}
+    sink = min(cell * 0.45, depth * 0.32)
     phase = Random(seed).uniform(-500, 500)
     for (i, j), layers in hits.items():
+        parts = []
         for hit in layers:
             hit.visible = False
             if hit.amount <= 0 or coverage <= 0:
@@ -191,10 +372,19 @@ def snow_mesh(hits, cell, depth, seed, min_patch=DEFAULT_MIN_PATCH, coverage=1.0
                 pattern = noise(Vector((i * 0.19 + phase, j * 0.19, hit.z / cell * 0.13)))
                 if 0.5 + 0.48 * pattern > coverage:
                     continue
-            deposits.append((i, j, hit))
-    cells = {}
-    for index, (i, j, _) in enumerate(deposits):
-        cells.setdefault((i, j), []).append(index)
+            parts.append((hit, base_depth(i, j, hit, cell, depth, seed) * hit.amount))
+
+        # A stack of overlapping layers is one shell with a shared bottom and top envelope.
+        shell = None
+        top = float("-inf")
+        for hit, thickness in sorted(parts, key=lambda part: part[0].z):
+            if shell is None or hit.z - sink > top + cell * 0.025:
+                shell = []
+                cells.setdefault((i, j), []).append(len(deposits))
+                deposits.append((i, j, shell))
+                top = float("-inf")
+            shell.append((hit, thickness))
+            top = max(top, hit.z + thickness)
 
     parents = list(range(4 * len(deposits)))
     corner_mask = [1, 2, 4, 8] * len(deposits)
@@ -217,13 +407,11 @@ def snow_mesh(hits, cell, depth, seed, min_patch=DEFAULT_MIN_PATCH, coverage=1.0
                 first = deposits[a][2]
                 for b in cells.get(neighbor, ()):
                     second = deposits[b][2]
-                    gradient_a = (first.nx, first.ny)[axis] / first.nz
-                    gradient_b = (second.nx, second.ny)[axis] / second.nz
-                    predicted = -0.5 * (gradient_a + gradient_b) * cell
-                    change = second.z - first.z
-                    error = abs(change - predicted)
-                    if error <= 0.70 * cell and abs(change) <= max(0.85 * cell, abs(predicted) + 0.45 * cell):
-                        matches.append((error + 0.2 * abs(change), a, b))
+                    score = join_score(first[0][0], second[0][0], 1 - axis, axis, cell)
+                    if score is None:
+                        score = touching_edge(first, second, axis, cell, depth, sink)
+                    if score is not None:
+                        matches.append((score, a, b))
             used_left, used_right = set(), set()
             for _, a, b in sorted(matches):
                 if a in used_left or b in used_right:
@@ -246,11 +434,12 @@ def snow_mesh(hits, cell, depth, seed, min_patch=DEFAULT_MIN_PATCH, coverage=1.0
                 used_right.add(b)
 
     positions, top_faces, borders = {}, [], {}
-    for index, (i, j, hit) in enumerate(deposits):
+    for index, (i, j, parts) in enumerate(deposits):
         if patch_sizes[root(patches, index)] < min_patch:
             continue
-        hit.visible = True
-        thickness = base_depth(i, j, hit, cell, depth, seed) * hit.amount
+        for hit, _ in parts:
+            hit.visible = True
+        base = parts[0][0]
         face = []
         for k, (dx, dy) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1))):
             key = root(parents, 4 * index + k)
@@ -258,13 +447,15 @@ def snow_mesh(hits, cell, depth, seed, min_patch=DEFAULT_MIN_PATCH, coverage=1.0
                 x, y = i + dx, j + dy
                 jx = 0.17 * noise(Vector((x * 0.78, y * 0.78, 13.41)))
                 jy = 0.17 * noise(Vector((x * 0.78, y * 0.78, 61.07)))
-                positions[key] = [len(positions), (x + jx) * cell, (y + jy) * cell, 0.0, 0.0, 0]
+                positions[key] = [len(positions), (x + jx) * cell, (y + jy) * cell, 0.0, 0.0, 0, 0.0, 0.0]
             row = positions[key]
             x, y = row[1] - (i + 0.5) * cell, row[2] - (j + 0.5) * cell
-            projected = -(hit.nx * x + hit.ny * y) / hit.nz
-            row[3] += hit.z + min(cell * 0.8, max(-cell * 0.8, projected))
-            row[4] += thickness
+            support_z, top_z = layer_span(parts, x, y, cell, depth)
+            row[3] += support_z
+            row[4] += top_z - support_z
             row[5] += 1
+            row[6] -= base.nx / base.nz
+            row[7] -= base.ny / base.nz
             face.append(row[0])
         top_faces.append(tuple(face))
         for a, b in zip(face, face[1:] + face[:1]):
@@ -273,14 +464,19 @@ def snow_mesh(hits, cell, depth, seed, min_patch=DEFAULT_MIN_PATCH, coverage=1.0
             else:
                 borders[a, b] = None
 
-    rim = {index for edge in borders for index in edge}
-    sink = min(cell * 0.45, depth * 0.32)
+    rim = round_rim(positions.values(), borders, cell)
     top, bottom, support = [], [], []
-    for index, x, y, z, thickness, count in positions.values():
+    for index, x, y, z, thickness, count, slope_x, slope_y in positions.values():
         z /= count
         thickness /= count
-        taper = 0.61 if thickness <= depth else 0.78
-        top.append((x, y, z + thickness * (taper if index in rim else 1.0)))
+        if index in rim:
+            px, py = rim[index]
+            # Move the underneath and top together along the estimated contact slope.
+            shift = ((px - x) * slope_x + (py - y) * slope_y) / count
+            z += max(-0.5 * cell, min(0.5 * cell, shift))
+            x, y = px, py
+            thickness *= 0.61 if thickness <= depth else 0.78
+        top.append((x, y, z + thickness))
         bottom.append((x, y, z - sink))
         support.append(z)
 
@@ -310,7 +506,7 @@ def load_hits(state):
     return hits
 
 
-def merge_hits(original, additions, cell):
+def merge_hits(original, additions, cell, *, amount_limit=3.2):
     """Accumulate a new stroke on the preview's existing lattice."""
     count = sum(map(len, original.values()))
     changed = False
@@ -319,7 +515,9 @@ def merge_hits(original, additions, cell):
         for incoming in new_layers:
             nearest = min(layers, key=lambda hit: abs(hit.z - incoming.z), default=None)
             if nearest is not None and abs(nearest.z - incoming.z) <= 0.45 * cell:
-                amount = min(3.2, nearest.amount + incoming.amount)
+                amount = nearest.amount + incoming.amount
+                if amount_limit is not None:
+                    amount = min(max(amount_limit, nearest.amount), amount)
                 changed |= amount > nearest.amount
                 nearest.amount = amount
             elif len(layers) < 8:

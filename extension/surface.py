@@ -2,6 +2,7 @@
 
 """Geometry Nodes used by the live snow surface."""
 
+import bmesh
 import bpy
 from bpy.app.handlers import persistent
 
@@ -15,6 +16,7 @@ def node_group():
     group = next((item for item in bpy.data.node_groups if item.get("snow_shaker_surface")), None)
     if group is not None:
         add_bottom_option(group)
+        fuse_contacts(group)
         return group
     group = bpy.data.node_groups.new(SURFACE_GROUP, 'GeometryNodeTree')
     group["snow_shaker_surface"] = True
@@ -66,6 +68,7 @@ def node_group():
     output.location = (530, 230)
     links.new(smooth.outputs["Mesh"], output.inputs["Geometry"])
     add_bottom_option(group)
+    fuse_contacts(group)
     return group
 
 
@@ -118,11 +121,72 @@ def add_bottom_option(group):
             node.location.x += 220
 
 
+def fuse_contacts(group):
+    if group.library is not None or any(node.get("snow_shaker_fuse") for node in group.nodes):
+        return
+    nodes, links = group.nodes, group.links
+    place = next((node for node in nodes if node.bl_idname == 'GeometryNodeSetPosition'), None)
+    if place is None:
+        return
+    downstream = next((link.to_socket for link in place.outputs["Geometry"].links
+                       if link.to_node.bl_idname in {'GeometryNodeDeleteGeometry', 'GeometryNodeSubdivisionSurface'}), None)
+    if downstream is None:
+        return
+
+    islands = nodes.new('GeometryNodeInputMeshIsland')
+    islands.location = (100, 30)
+    split = nodes.new('GeometryNodeSplitToInstances')
+    split.location = (310, 230)
+    fuse = nodes.new('GeometryNodeMeshBoolean')
+    fuse.location = (530, 230)
+    fuse.label = "Fuse Touching Snow"
+    fuse.operation = 'UNION'
+    fuse.solver = 'MANIFOLD'
+    fuse["snow_shaker_fuse"] = True
+    edge_faces = nodes.new('GeometryNodeInputMeshEdgeNeighbors')
+    edge_faces.location = (100, -190)
+    open_edge = nodes.new('FunctionNodeCompare')
+    open_edge.data_type, open_edge.operation = 'INT', 'NOT_EQUAL'
+    open_edge.location = (295, -180)
+    open_edge.inputs["B"].default_value = 2
+    single_shell = nodes.new('FunctionNodeCompare')
+    single_shell.data_type, single_shell.operation = 'INT', 'LESS_EQUAL'
+    single_shell.location = (295, 15)
+    single_shell.inputs["B"].default_value = 1
+    bypass = nodes.new('FunctionNodeBooleanMath')
+    bypass.operation = 'OR'
+    bypass.location = (495, 20)
+    bypass_stats = nodes.new('GeometryNodeAttributeStatistic')
+    bypass_stats.data_type, bypass_stats.domain = 'FLOAT', 'EDGE'
+    bypass_stats.location = (670, 20)
+    select = nodes.new('GeometryNodeSwitch')
+    select.input_type = 'GEOMETRY'
+    select.label = "Keep Open Meshes Editable"
+    select.location = (900, 230)
+    links.new(place.outputs["Geometry"], split.inputs["Geometry"])
+    links.new(islands.outputs["Island Index"], split.inputs["Group ID"])
+    links.new(split.outputs["Instances"], fuse.inputs["Mesh"])
+    links.new(edge_faces.outputs["Face Count"], open_edge.inputs["A"])
+    links.new(islands.outputs["Island Count"], single_shell.inputs["A"])
+    links.new(single_shell.outputs["Result"], bypass.inputs[0])
+    links.new(open_edge.outputs["Result"], bypass.inputs[1])
+    links.new(place.outputs["Geometry"], bypass_stats.inputs["Geometry"])
+    links.new(bypass.outputs["Boolean"], bypass_stats.inputs["Attribute"])
+    links.new(bypass_stats.outputs["Max"], select.inputs["Switch"])
+    links.new(fuse.outputs["Mesh"], select.inputs["False"])
+    links.new(place.outputs["Geometry"], select.inputs["True"])
+    links.new(select.outputs[0], downstream)
+    for node in nodes:
+        if node not in {islands, split, fuse, edge_faces, open_edge, single_shell, bypass, bypass_stats, select} and node.location.x >= 310:
+            node.location.x += 820
+
+
 @persistent
 def upgrade_surface_groups(_=None):
     for group in bpy.data.node_groups:
         if group.get("snow_shaker_surface"):
             add_bottom_option(group)
+            fuse_contacts(group)
 
 
 def modifier_input(modifier, label):
@@ -140,3 +204,23 @@ def removes_bottom(modifier):
     return is_surface(modifier) and any(
         item.name == REMOVE_BOTTOM for item in modifier.node_group.interface.items_tree
     ) and modifier_input(modifier, REMOVE_BOTTOM).value
+
+
+def has_multiple_shells(mesh):
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        if not bm.verts:
+            return False
+        first = next(iter(bm.verts))
+        visited, pending = {first}, [first]
+        while pending:
+            vert = pending.pop()
+            for edge in vert.link_edges:
+                other = edge.other_vert(vert)
+                if other not in visited:
+                    visited.add(other)
+                    pending.append(other)
+        return len(visited) < len(bm.verts)
+    finally:
+        bm.free()

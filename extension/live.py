@@ -26,11 +26,12 @@ GRAIN = Struct("<4f")
 FLOAT = Struct("<f")
 HEADER = Struct("<I")
 CONFIG = Struct("<II5f")
-COMMAND = Struct("<II2f")
-STEP, PUSH, SETTLE, EMIT = range(4)
+COMMAND = Struct("<II3f")
+STEP, PUSH, SETTLE, EMIT, PARK = range(5)
 FINAL = 1 << 31
 SNOWFALL_CAPACITY = 8192
 MAX_EMISSION = 192
+SHOVEL_WIDTH_FRACTION = 0.87
 
 
 def available():
@@ -81,9 +82,9 @@ class Worker:
             self.close()
             raise snow.ShakerError(f"Could not start Nebula ({error})") from error
 
-    def send(self, command, target=(0.0, 0.0), particles=()):
+    def send(self, command, target=(0.0, 0.0), particles=(), *, blade_width=0.0):
         try:
-            message = COMMAND.pack(command, len(particles), *target)
+            message = COMMAND.pack(command, len(particles), *target, blade_width)
             if particles:
                 message += b''.join(GRAIN.pack(*particle) for particle in particles)
             self.process.stdin.write(message)
@@ -138,8 +139,9 @@ class Worker:
 
 
 def connected_layer(hits, center, reach, cell, depth, seed, location):
-    candidates = (((i, j), hit) for i in range(center[0] - 2, center[0] + 3)
-                  for j in range(center[1] - 2, center[1] + 3) for hit in hits.get((i, j), ())
+    ix, iy = floor(location.x / cell), floor(location.y / cell)
+    candidates = (((i, j), hit) for i in range(ix - 2, ix + 3)
+                  for j in range(iy - 2, iy + 3) for hit in hits.get((i, j), ())
                   if hit.visible and hit.amount > 0)
 
     def distance(candidate):
@@ -181,10 +183,21 @@ def terrain_bytes(height, x0, y0, z0, domain, scale):
                     for j in range(RESOLUTION) for i in range(RESOLUTION))
 
 
+def fit_patch_center(focus, cursor, width, radius, cell):
+    if focus is None:
+        return cursor.copy()
+    # Keep the first dab and its brush footprint inside the visible patch.
+    margin = max(0.0, width * 0.5 - radius * 1.8 - cell * 0.25)
+    x = min(cursor.x + margin, max(cursor.x - margin, focus.x))
+    y = min(cursor.y + margin, max(cursor.y - margin, focus.y))
+    z = min(cursor.z + radius, max(cursor.z - radius, focus.z))
+    return Vector((x, y, z))
+
+
 class Patch:
     snowfall = False
 
-    def __init__(self, context, obj, cursor, radius, depth):
+    def __init__(self, context, obj, cursor, radius, depth, *, center=None):
         state = obj[snow.PREVIEW]
         self.cell, self.depth, self.seed = state["cell"], depth, state["seed"]
         self.min_patch = state.get("min_patch", snow.DEFAULT_MIN_PATCH)
@@ -192,13 +205,13 @@ class Patch:
         self.hits = snow.load_hits(state)
         self.matrix = obj.matrix_world.copy()
         self.inverse = self.matrix.inverted_safe()
-        self.cell_index = floor(cursor.x / self.cell), floor(cursor.y / self.cell)
         self.radius = min(9 * self.cell, max(self.cell * 0.76, radius))
-        self.reach = ceil(self.radius * 2.65 / self.cell) + 1
+        self.reach = min(25, max(10, ceil(self.radius * 3.3 / self.cell) + 1))
         cell = self.cell
-        i, j = self.cell_index
-        self.x0, self.y0 = (i - self.reach - 1) * cell, (j - self.reach - 1) * cell
         width = (self.reach * 2 + 3) * cell
+        self.center = fit_patch_center(center, cursor, width, self.radius, cell)
+        i, j = self.cell_index = floor(self.center.x / cell), floor(self.center.y / cell)
+        self.x0, self.y0 = self.center.x - width * 0.5, self.center.y - width * 0.5
         self.domain = min(MAX_DOMAIN, width * 0.092 / cell)
         self.scale = self.domain / width
         self.layers = connected_layer(self.hits, self.cell_index, self.reach, cell, depth, self.seed, cursor)
@@ -250,7 +263,8 @@ class Patch:
             raise snow.ShakerError("This slope is too tall for one Live Shovel stroke. Try a flatter area")
         self.terrain = terrain_bytes(self.height, self.x0, self.y0, self.z0, self.domain, self.scale)
         self.start = self.target(cursor)
-        self.blade_size = self.radius * self.scale * 0.76, min(0.7, max(0.10, depth * self.scale * 1.8))
+        self.blade_size = (self.radius * self.scale * SHOVEL_WIDTH_FRACTION,
+                           min(0.7, max(0.10, depth * self.scale * 1.8)))
         self.particles = []
         spacing = cell * self.scale
         for (a, b), hit in self.seeds:
@@ -274,6 +288,11 @@ class Patch:
         return tuple(max(pad, min(self.domain - pad, (value - origin) * self.scale))
                      for value, origin in ((position.x, self.x0), (position.y, self.y0)))
 
+    def contains(self, position):
+        x, y = self.target(position)
+        return (abs((position.x - self.x0) * self.scale - x) < 0.001
+                and abs((position.y - self.y0) * self.scale - y) < 0.001)
+
     def cut(self):
         for _, hit in self.seeds:
             hit.amount = 0.0
@@ -294,6 +313,7 @@ class Patch:
                     volumes[key] += volume * weight / total
 
         scale = self.scale**3 * self.cell**2
+        placed = {}
         for (a, b), volume in volumes.items():
             thickness = volume / scale
             if thickness < min(self.depth * 0.12, self.cell * 0.14):
@@ -307,6 +327,8 @@ class Patch:
                 else:
                     column.append(hit)
             hit.amount += thickness / snow.base_depth(a, b, hit, self.cell, self.depth, self.seed)
+            placed[a, b] = [hit]
+        return placed
 
 
 class SnowfallPatch:
@@ -314,17 +336,19 @@ class SnowfallPatch:
     blade_size = 0.0, 0.0
     start = 0.0, 0.0
 
-    def __init__(self, tree, frame, cursor, radius, cell, depth, slope, existing):
+    def __init__(self, tree, frame, cursor, radius, cell, depth, slope, existing, *, center=None):
         self.inverse = frame.inverted()
-        center = self.inverse @ cursor
+        local_cursor = self.inverse @ cursor
+        focus = self.inverse @ center if center is not None else None
         self.cell, self.depth = cell, depth
         self.seed = existing["seed"] if existing is not None else 1
         self.radius = min(14 * cell, max(2.2 * cell, radius))
         self.random = Random(self.seed)
-        i, j = floor(center.x / cell), floor(center.y / cell)
         reach = ceil(2.55 * self.radius / cell) + 2
-        self.x0, self.y0 = (i - reach - 1) * cell, (j - reach - 1) * cell
         width = (reach * 2 + 3) * cell
+        center = self.center = fit_patch_center(focus, local_cursor, width, self.radius, cell)
+        i, j = floor(center.x / cell), floor(center.y / cell)
+        self.x0, self.y0 = center.x - width * 0.5, center.y - width * 0.5
         self.domain = min(MAX_DOMAIN, width * 0.12 / cell)
         self.scale = self.domain / width
 
@@ -349,9 +373,8 @@ class SnowfallPatch:
                 nz = (normal_transform @ normal).normalized()
                 self.support[a, b] = snow.Hit(z, *nz, 0.0)
                 for hit in old.get((a, b), ()):
-                    if hit.visible and abs(hit.z - z) < cell * 0.38:
-                        self.heights[a, b] += min(self.radius * 0.4,
-                                                  snow.base_depth(a, b, hit, cell, depth, self.seed) * hit.amount)
+                    if hit.visible and abs(hit.z - z) <= cell * 0.45:
+                        self.heights[a, b] += snow.base_depth(a, b, hit, cell, depth, self.seed) * hit.amount
                         break
         if not self.support:
             raise snow.ShakerError("Aim Live Snowfall at an exposed, upward-facing surface")
@@ -366,13 +389,16 @@ class SnowfallPatch:
         return sum(self.heights.get(key, self.void_height) * weight
                    for key, weight in lattice_weights(x, y, self.cell))
 
+    def contains(self, center):
+        pad = self.radius * self.scale
+        cx, cz = (center.x - self.x0) * self.scale, (center.y - self.y0) * self.scale
+        return pad <= cx <= self.domain - pad and pad <= cz <= self.domain - pad
+
     def emit(self, cursor, count):
         if cursor is None or count <= 0:
             return []
         center = self.inverse @ cursor
-        pad = self.radius * self.scale
-        cx, cz = (center.x - self.x0) * self.scale, (center.y - self.y0) * self.scale
-        if not (pad <= cx <= self.domain - pad and pad <= cz <= self.domain - pad):
+        if not self.contains(center):
             return []
         particles = []
         rng = self.random
@@ -390,6 +416,7 @@ class SnowfallPatch:
 
     def deposits(self, particles):
         volumes = defaultdict(float)
+        max_height = max(self.depth * 3.5, self.radius * 0.75, self.cell * 2)
         for x, height, y, volume in particles:
             world_z = self.z0 + height / self.scale
             xy = self.x0 + x / self.scale, self.y0 + y / self.scale
@@ -397,7 +424,7 @@ class SnowfallPatch:
                 if key not in self.support:
                     continue
                 above = world_z - self.heights[key]
-                if -self.cell * 0.65 <= above <= max(self.depth * 2.2, self.cell * 2):
+                if -self.cell * 0.65 <= above <= max_height:
                     volumes[key] += volume * share
         additions = {}
         area = self.scale**3 * self.cell**2
@@ -406,6 +433,6 @@ class SnowfallPatch:
             if thickness < min(self.depth * 0.12, self.cell * 0.10):
                 continue
             hit = self.support[i, j]
-            hit.amount = min(3.2, thickness / snow.base_depth(i, j, hit, self.cell, self.depth, self.seed))
+            hit.amount = thickness / snow.base_depth(i, j, hit, self.cell, self.depth, self.seed)
             additions[i, j] = [hit]
         return additions
