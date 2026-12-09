@@ -310,6 +310,27 @@ def load_hits(state):
     return hits
 
 
+def merge_hits(original, additions, cell):
+    """Accumulate a new stroke on the preview's existing lattice."""
+    count = sum(map(len, original.values()))
+    changed = False
+    for key, new_layers in additions.items():
+        layers = original.setdefault(key, [])
+        for incoming in new_layers:
+            nearest = min(layers, key=lambda hit: abs(hit.z - incoming.z), default=None)
+            if nearest is not None and abs(nearest.z - incoming.z) <= 0.45 * cell:
+                amount = min(3.2, nearest.amount + incoming.amount)
+                changed |= amount > nearest.amount
+                nearest.amount = amount
+            elif len(layers) < 8:
+                if count >= MAX_HITS:
+                    raise ShakerError("This snow preview is full. Deselect it to start a new one")
+                layers.append(incoming)
+                changed = True
+                count += 1
+    return changed
+
+
 def shovel_snow(hits, stamps, radius, cell, depth, seed):
     active = [(i, j, hit) for (i, j), layers in hits.items() for hit in layers if hit.amount > 0]
     cells = {}

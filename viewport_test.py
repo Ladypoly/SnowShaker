@@ -1,4 +1,4 @@
-"""Verify the native tools, F resize, and live mesh in Blender 5.3."""
+"""Verify F resize, lightweight previews, and stroke merging in Blender 5.3."""
 
 import traceback
 
@@ -43,16 +43,15 @@ def check_viewport():
         with bpy.context.temp_override(window=window, area=area, region=region):
             assert operator('INVOKE_DEFAULT', **properties) == {'RUNNING_MODAL'}
 
-    def drafts():
-        return [obj for obj in bpy.context.scene.objects
-                if obj.get("snow_shaker") and not obj.get("snow_shaker_preview")]
+    def drag(offset=0):
+        window.event_simulate(type='LEFTMOUSE', value='PRESS', x=x + offset, y=y)
+        window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + offset + 15, y=y + 6)
 
-    def drag():
-        window.event_simulate(type='LEFTMOUSE', value='PRESS', x=x, y=y)
-        window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x + 15, y=y + 6)
+    def release(offset=0):
+        window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x + offset + 15, y=y + 6)
 
-    def release():
-        window.event_simulate(type='LEFTMOUSE', value='RELEASE', x=x + 15, y=y + 6)
+    def snow_count():
+        return sum(bool(obj.get("snow_shaker")) for obj in bpy.context.scene.objects)
 
     activate("snow_shaker.paint")
     window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x, y=y)
@@ -72,20 +71,37 @@ def check_viewport():
 
     invoke_binding("Brush Snow", 'LEFTMOUSE')
     drag()
-    for _ in range(14):
-        if drafts():
-            break
+    before_meshes = len(bpy.data.meshes)
+    for _ in range(6):
         yield
-    assert drafts() and window.view_layer.objects.active == plane, "No live mesh while painting"
-    assert drafts()[0].modifiers[0].type == 'NODES'
-    assert len(drafts()[0].data.polygons) > 24
+    assert snow_count() == 0 and len(bpy.data.meshes) == before_meshes, "Painting allocated a mesh before release"
     release()
     for _ in range(20):
         if window.view_layer.objects.active != plane:
             break
         yield
     preview = window.view_layer.objects.active
-    assert preview.get("snow_shaker_preview") and not drafts(), "Brush did not finalize the live mesh"
+    assert preview.get("snow_shaker_preview") and snow_count() == 1, "Brush did not create its final mesh"
+    assert preview.modifiers[0].type == 'NODES'
+    assert len(preview.data.polygons) > 24
+
+    geometry = preview.data
+    state = preview["snow_shaker_preview"]
+    original_hits, cell = len(state["hits"]), state["cell"]
+    settings.brush_radius = 42
+    invoke_binding("Brush Snow", 'LEFTMOUSE')
+    drag(offset=40)
+    for _ in range(5):
+        yield
+    assert preview.data == geometry and snow_count() == 1, "Continuation altered the mesh while painting"
+    release(offset=40)
+    for _ in range(20):
+        if preview.data != geometry:
+            break
+        yield
+    assert window.view_layer.objects.active == preview and snow_count() == 1
+    assert len(preview["snow_shaker_preview"]["hits"]) > original_hits
+    assert preview["snow_shaker_preview"]["cell"] == cell
 
     settings.brush_radius = 21
     activate("snow_shaker.shovel")
@@ -102,19 +118,16 @@ def check_viewport():
 
     activate("snow_shaker.paint")
     yield
+    before_cancel = preview.data
     invoke_binding("Brush Snow", 'LEFTMOUSE')
     drag()
-    for _ in range(14):
-        if drafts():
-            break
+    for _ in range(4):
         yield
-    assert drafts(), "Expected an in-progress preview before cancel"
     window.event_simulate(type='ESC', value='PRESS', x=x, y=y)
     yield
     release()
     yield
-    assert sum(bool(obj.get("snow_shaker_preview")) for obj in bpy.context.scene.objects) == 1
-    assert not drafts()
+    assert snow_count() == 1 and preview.data == before_cancel
 
     with bpy.context.temp_override(window=window, area=area, region=region):
         assert bpy.ops.snow_shaker.adjust_preview('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
@@ -132,7 +145,7 @@ def step():
         next(checks)
         return 0.25
     except StopIteration:
-        print("PASS: Native F resize, live Geometry Nodes, Shovel, and Adjust Snow", flush=True)
+        print("PASS: Native F resize, mesh-on-release, stroke merge, Shovel, and Adjust Snow", flush=True)
     except Exception:
         traceback.print_exc()
     bpy.ops.wm.quit_blender()

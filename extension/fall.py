@@ -21,7 +21,7 @@ class Flake:
 
 
 class Snowfall:
-    def __init__(self, tree, cell, radius, height, coverage, slope, seed):
+    def __init__(self, tree, cell, radius, height, coverage, slope, seed, landing_frame=None):
         self.tree = tree
         self.cell = cell
         self.radius = radius
@@ -33,6 +33,8 @@ class Snowfall:
         self.hits = {}
         self.hit_count = 0
         self.revision = 0
+        self.world_to_landing = landing_frame.inverted() if landing_frame is not None else None
+        self.normal_to_landing = landing_frame.to_3x3().transposed() if landing_frame is not None else None
         self.drift = min(radius * 0.6, 0.42)
         self.lifetime = 2.0 + 1.05 * sqrt(height)
 
@@ -65,7 +67,16 @@ class Snowfall:
             falling.append(flake)
         self.flakes = falling
 
+    def settle(self):
+        while self.flakes:
+            self.step(1 / 30)
+
     def deposit(self, contact, normal):
+        if self.world_to_landing is not None:
+            contact = self.world_to_landing @ contact
+            normal = (self.normal_to_landing @ normal).normalized()
+            if normal.z <= 1e-6:
+                return
         cell = self.cell
         i, j = floor(contact.x / cell), floor(contact.y / cell)
         dx, dy = (i + 0.5) * cell - contact.x, (j + 0.5) * cell - contact.y

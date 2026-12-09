@@ -1,8 +1,10 @@
 # Snow Shaker for Blender 5.3
 
-Sprinkle snow onto a Blender scene, shovel paths, and bake the result into editable meshes with packed UVs. Geometry Nodes rounds the snow and controls its depth as flakes accumulate.
+Sprinkle snow onto a Blender scene, shovel paths, and bake the result into editable meshes with packed UVs. Snow Shaker draws a lightweight preview while you paint and builds the Geometry Nodes surface on release.
 
-[Download Snow Shaker 1.3.0](snow_shaker-1.3.0.zip)
+[Download Snow Shaker 1.4.0](https://github.com/Ladypoly/SnowShaker/releases/tag/v1.4.0)
+
+![An animated Blender demo of painting snow, releasing to create a mesh, then adding a second stroke to the same snow object](docs/showcase.webp)
 
 ## Install
 
@@ -12,11 +14,12 @@ Sprinkle snow onto a Blender scene, shovel paths, and bake the result into edita
 
 ## Use
 
-- **Brush Snow** activates the snow brush. Hold or drag to watch flakes fall and build a surface. Release to finish the stroke. The tool stays active for another stroke.
+- **Brush Snow** activates the snow brush. Hold or drag to see falling and settled flakes. Release to build the mesh. Keep the snow preview selected to merge subsequent strokes into it. Deselect it to start a separate snow object.
 - Press **F** in the viewport and move the mouse to resize. Click or press **Enter** to accept. **Esc** cancels the resize or an active stroke.
 - Select a snow preview and use **Shovel Snow** to clear a path and push snow into banks. The shovel uses the same brush radius.
 - **Cover Scene** sprinkles the visible scene in one pass. Enable **Selected Objects Only** to limit this pass to a selection. The extension sets sampling detail automatically. Use the brush up close to catch fine branches and narrow rails.
 - **Adjust Snow** changes depth and retained coverage on a selected preview. **More Settings** shows the controls for patch size, variation, and smoothing. You can restore the original deposits with Retained Coverage. Shoveled areas stay clear.
+- **Remove Bottom** in the **Snow Shaker Surface** Geometry Nodes modifier removes underside faces before subdivision and keeps the top and side walls. Leave it off for a closed mesh.
 - **Bake & UV Unwrap** applies the surface and packs UVs on selected previews. Use Blender's regular mesh tools after baking.
 
 Snow falls along world Z and uses evaluated scene surfaces, including visible instances. Small disconnected patches are skipped. For previews generated with an older cutoff, **Clean Loose Snow** applies the current default.
@@ -27,7 +30,7 @@ Run these commands from this folder with Blender 5.3.
 
 ```text
 blender --command extension build --source-dir extension --output-dir .
-blender --command extension validate snow_shaker-1.3.0.zip
+blender --command extension validate snow_shaker-1.4.0.zip
 ```
 
 Install the ZIP in the default user extension repository, then run the checks.

@@ -146,6 +146,19 @@ assert max(v.co.z for v in legacy.data.vertices) < 0.3
 assert bpy.ops.snow_shaker.clean_preview() == {'CANCELLED'}
 print("Closed narrow patches retained, loose and upper layers cleaned, and preview edits reversible")
 
+assert addon.surface.modifier_input(modifier, addon.surface.REMOVE_BOTTOM).value is False
+addon.surface.modifier_input(modifier, "Smoothing").value = 0
+addon.surface.modifier_input(modifier, addon.surface.REMOVE_BOTTOM).value = True
+legacy.update_tag()
+context.view_layer.update()
+evaluated = legacy.evaluated_get(context.evaluated_depsgraph_get()).data
+assert len(evaluated.polygons) == len(legacy.data.polygons) - 5, "Only the five underside quads should be removed"
+assert bpy.ops.snow_shaker.bake_snow() == {'FINISHED'}
+assert not legacy.modifiers and legacy.data.uv_layers.active
+assert len(legacy.data.polygons) == 17
+assert len({tuple(item.vector) for item in legacy.data.uv_layers.active.uv}) > 20
+print("Optional bottom removal kept the top and walls and baked an open mesh with packed UVs")
+
 legacy.select_set(False)
 brushed.select_set(True)
 context.view_layer.objects.active = brushed

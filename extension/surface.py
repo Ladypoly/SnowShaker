@@ -3,15 +3,18 @@
 """Geometry Nodes used by the live snow surface."""
 
 import bpy
+from bpy.app.handlers import persistent
 
 SURFACE_GROUP = "Snow Shaker Surface"
 SUPPORT = "snow_support_z"
 THICKNESS = "snow_depth_factor"
+REMOVE_BOTTOM = "Remove Bottom"
 
 
 def node_group():
     group = next((item for item in bpy.data.node_groups if item.get("snow_shaker_surface")), None)
     if group is not None:
+        add_bottom_option(group)
         return group
     group = bpy.data.node_groups.new(SURFACE_GROUP, 'GeometryNodeTree')
     group["snow_shaker_surface"] = True
@@ -62,7 +65,64 @@ def node_group():
     output = nodes.new('NodeGroupOutput')
     output.location = (530, 230)
     links.new(smooth.outputs["Mesh"], output.inputs["Geometry"])
+    add_bottom_option(group)
     return group
+
+
+def add_bottom_option(group):
+    if group.library is not None or any(item.name == REMOVE_BOTTOM for item in group.interface.items_tree):
+        return
+    nodes, links = group.nodes, group.links
+    start = next((node for node in nodes if node.bl_idname == 'NodeGroupInput'), None)
+    smooth = next((node for node in nodes if node.bl_idname == 'GeometryNodeSubdivisionSurface'), None)
+    weight = next((node for node in nodes if node.bl_idname == 'GeometryNodeInputNamedAttribute'
+                   and node.inputs["Name"].default_value == THICKNESS), None)
+    if start is None or smooth is None or weight is None or not smooth.inputs["Mesh"].is_linked:
+        return
+
+    remove = group.interface.new_socket(name=REMOVE_BOTTOM, in_out='INPUT', socket_type='NodeSocketBool')
+    remove.default_value = False
+    remove.description = "Remove the underside while keeping the snow's top and side walls"
+    bottom_vertex = nodes.new('ShaderNodeMath')
+    bottom_vertex.operation = 'LESS_THAN'
+    bottom_vertex.label = "Below the snow contact surface"
+    bottom_vertex.location = (-540, -670)
+    bottom_vertex.inputs[1].default_value = 0.0
+    links.new(weight.outputs["Attribute"], bottom_vertex.inputs[0])
+
+    points = nodes.new('GeometryNodeFieldOnDomain')
+    points.data_type, points.domain = 'FLOAT', 'POINT'
+    points.location = (-320, -670)
+    links.new(bottom_vertex.outputs[0], points.inputs["Value"])
+    all_bottom = nodes.new('ShaderNodeMath')
+    all_bottom.operation = 'GREATER_THAN'
+    all_bottom.label = "Every vertex belongs to the underside"
+    all_bottom.location = (-100, -670)
+    all_bottom.inputs[1].default_value = 0.999
+    links.new(points.outputs["Value"], all_bottom.inputs[0])
+    enabled = nodes.new('FunctionNodeBooleanMath')
+    enabled.operation = 'AND'
+    enabled.location = (110, -530)
+    links.new(start.outputs[REMOVE_BOTTOM], enabled.inputs[0])
+    links.new(all_bottom.outputs[0], enabled.inputs[1])
+
+    remove_faces = nodes.new('GeometryNodeDeleteGeometry')
+    remove_faces.domain, remove_faces.mode = 'FACE', 'ALL'
+    remove_faces.location = smooth.location.copy()
+    links.new(smooth.inputs["Mesh"].links[0].from_socket, remove_faces.inputs["Geometry"])
+    links.new(enabled.outputs["Boolean"], remove_faces.inputs["Selection"])
+    links.new(remove_faces.outputs["Geometry"], smooth.inputs["Mesh"])
+    smooth.location.x += 220
+    for node in nodes:
+        if node.bl_idname == 'NodeGroupOutput':
+            node.location.x += 220
+
+
+@persistent
+def upgrade_surface_groups(_=None):
+    for group in bpy.data.node_groups:
+        if group.get("snow_shaker_surface"):
+            add_bottom_option(group)
 
 
 def modifier_input(modifier, label):
@@ -74,3 +134,9 @@ def modifier_input(modifier, label):
 def is_surface(modifier):
     return modifier is not None and modifier.type == 'NODES' and modifier.node_group is not None and bool(
         modifier.node_group.get("snow_shaker_surface"))
+
+
+def removes_bottom(modifier):
+    return is_surface(modifier) and any(
+        item.name == REMOVE_BOTTOM for item in modifier.node_group.interface.items_tree
+    ) and modifier_input(modifier, REMOVE_BOTTOM).value
