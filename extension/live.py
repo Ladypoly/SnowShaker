@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Local snow deposits and the Nebula worker used by Live Shovel."""
+"""Local snow deposits and the shared Nebula worker."""
 
 import ctypes
 import os
 from collections import defaultdict, deque
-from math import ceil, floor
+from math import ceil, cos, floor, sin, sqrt, tau
 from pathlib import Path
+from random import Random
 from struct import Struct, iter_unpack
 import subprocess
 import sys
@@ -24,9 +25,12 @@ RESOLUTION = 65
 GRAIN = Struct("<4f")
 FLOAT = Struct("<f")
 HEADER = Struct("<I")
-CONFIG = Struct("<I5f")
-COMMAND = Struct("<I2f")
+CONFIG = Struct("<II5f")
+COMMAND = Struct("<II2f")
+STEP, PUSH, SETTLE, EMIT = range(4)
 FINAL = 1 << 31
+SNOWFALL_CAPACITY = 8192
+MAX_EMISSION = 192
 
 
 def available():
@@ -48,20 +52,22 @@ class Worker:
                               wintypes.LPDWORD, wintypes.LPDWORD]
         self.peek.restype = wintypes.BOOL
         self.available_bytes = wintypes.DWORD()
+        self.snowfall = patch.snowfall
         self.count = len(patch.particles)
+        self.capacity = SNOWFALL_CAPACITY if self.snowfall else self.count
         self.pending = False
-        self.frame_size = HEADER.size + self.count * GRAIN.size
+        self.max_frame_size = HEADER.size + self.capacity * GRAIN.size
         self.buffer = bytearray()
         folder = Path(self.temp.name)
         config = folder / "start.bin"
         try:
             with config.open('wb') as stream:
-                stream.write(CONFIG.pack(self.count, patch.domain, patch.blade_width, patch.blade_height, *patch.start))
+                stream.write(CONFIG.pack(self.count, self.snowfall, patch.domain, *patch.blade_size, *patch.start))
                 stream.write(patch.terrain)
                 stream.write(b''.join(GRAIN.pack(*p) for p in patch.particles))
             self.log_path = folder / "nebula.log"
             self.log = self.log_path.open('wb')
-            read_handle, write_handle = _winapi.CreatePipe(None, self.frame_size)
+            read_handle, write_handle = _winapi.CreatePipe(None, self.max_frame_size)
             self.output = os.fdopen(msvcrt.open_osfhandle(read_handle, os.O_RDONLY | os.O_BINARY), 'rb', buffering=0)
             with os.fdopen(msvcrt.open_osfhandle(write_handle, os.O_WRONLY | os.O_BINARY), 'wb', buffering=0) as writer:
                 self.process = subprocess.Popen(
@@ -70,14 +76,17 @@ class Worker:
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             self.pipe = read_handle
-            self.send(0, patch.start)
+            self.send(STEP, patch.start)
         except (OSError, snow.ShakerError) as error:
             self.close()
             raise snow.ShakerError(f"Could not start Nebula ({error})") from error
 
-    def send(self, command, target):
+    def send(self, command, target=(0.0, 0.0), particles=()):
         try:
-            self.process.stdin.write(COMMAND.pack(command, *target))
+            message = COMMAND.pack(command, len(particles), *target)
+            if particles:
+                message += b''.join(GRAIN.pack(*particle) for particle in particles)
+            self.process.stdin.write(message)
         except OSError as error:
             raise self.failure() from error
         self.sent = monotonic()
@@ -88,7 +97,7 @@ class Worker:
             log = self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             log = []
-        detail = log[-1] if log and log[-1].startswith("Live Shovel:") else "Vulkan worker stopped responding"
+        detail = log[-1] if log and log[-1].startswith("Nebula:") else "Vulkan worker stopped responding"
         return snow.ShakerError(detail)
 
     def poll(self):
@@ -96,20 +105,23 @@ class Worker:
             return None
         if not self.peek(self.pipe, None, 0, None, ctypes.byref(self.available_bytes), None):
             raise self.failure()
-        size = min(self.available_bytes.value, self.frame_size - len(self.buffer))
+        size = min(self.available_bytes.value, self.max_frame_size - len(self.buffer))
         if size:
             self.buffer.extend(self.output.read(size))
-        if len(self.buffer) < self.frame_size:
-            if self.process.poll() is not None or monotonic() - self.sent > 8:
-                raise self.failure()
-            return None
-        info, = HEADER.unpack_from(self.buffer)
-        if info & ~FINAL != self.count:
-            raise snow.ShakerError("Nebula returned an invalid grain count")
-        positions = list(iter_unpack(GRAIN.format, memoryview(self.buffer)[HEADER.size:]))
-        self.buffer.clear()
-        self.pending = False
-        return bool(info & FINAL), positions
+        if len(self.buffer) >= HEADER.size:
+            info, = HEADER.unpack_from(self.buffer)
+            count = info & ~FINAL
+            if not self.count <= count <= self.capacity:
+                raise snow.ShakerError("Nebula returned an invalid grain count")
+            if len(self.buffer) == HEADER.size + count * GRAIN.size:
+                positions = list(iter_unpack(GRAIN.format, memoryview(self.buffer)[HEADER.size:]))
+                self.buffer.clear()
+                self.count = count
+                self.pending = False
+                return bool(info & FINAL), positions
+        if self.process.poll() is not None or monotonic() - self.sent > 8:
+            raise self.failure()
+        return None
 
     def close(self):
         if self.process is not None:
@@ -155,7 +167,23 @@ def connected_layer(hits, center, reach, cell, depth, seed, location):
     return layers
 
 
+def lattice_weights(x, y, cell):
+    a, b = x / cell - 0.5, y / cell - 0.5
+    i, j = floor(a), floor(b)
+    for u, wx in ((i, 1 - (a - i)), (i + 1, a - i)):
+        for v, wy in ((j, 1 - (b - j)), (j + 1, b - j)):
+            yield (u, v), wx * wy
+
+
+def terrain_bytes(height, x0, y0, z0, domain, scale):
+    step = domain / (RESOLUTION - 3) / scale
+    return b''.join(FLOAT.pack((height(x0 + (i - 1) * step, y0 + (j - 1) * step) - z0) * scale)
+                    for j in range(RESOLUTION) for i in range(RESOLUTION))
+
+
 class Patch:
+    snowfall = False
+
     def __init__(self, context, obj, cursor, radius, depth):
         state = obj[snow.PREVIEW]
         self.cell, self.depth, self.seed = state["cell"], depth, state["seed"]
@@ -220,13 +248,9 @@ class Patch:
         self.z0 = min(self.heights.values()) - 0.18 / self.scale
         if (max(self.heights.values()) - self.z0) * self.scale > self.domain - 0.35:
             raise snow.ShakerError("This slope is too tall for one Live Shovel stroke. Try a flatter area")
-        grid_step = self.domain / (RESOLUTION - 3) / self.scale
-        self.terrain = b''.join(FLOAT.pack(
-            (self.height(self.x0 + (a - 1) * grid_step, self.y0 + (b - 1) * grid_step) - self.z0) * self.scale)
-            for b in range(RESOLUTION) for a in range(RESOLUTION))
+        self.terrain = terrain_bytes(self.height, self.x0, self.y0, self.z0, self.domain, self.scale)
         self.start = self.target(cursor)
-        self.blade_width = self.radius * self.scale * 0.76
-        self.blade_height = min(0.7, max(0.10, depth * self.scale * 1.8))
+        self.blade_size = self.radius * self.scale * 0.76, min(0.7, max(0.10, depth * self.scale * 1.8))
         self.particles = []
         spacing = cell * self.scale
         for (a, b), hit in self.seeds:
@@ -243,11 +267,7 @@ class Patch:
                                            (y - self.y0) * self.scale, volume))
 
     def height(self, x, y):
-        u, v = x / self.cell - 0.5, y / self.cell - 0.5
-        i, j = floor(u), floor(v)
-        tx, ty = u - i, v - j
-        return sum(self.heights[i + a, j + b] * wx * wy
-                   for a, wx in ((0, 1 - tx), (1, tx)) for b, wy in ((0, 1 - ty), (1, ty)))
+        return sum(self.heights[key] * weight for key, weight in lattice_weights(x, y, self.cell))
 
     def target(self, position):
         pad = self.radius * self.scale
@@ -266,19 +286,12 @@ class Patch:
                  if max(abs(key[0] - i), abs(key[1] - j)) <= self.reach
                  and (key not in self.layers or hit.visible or hit.amount <= 0.0)}
         for x, y, z, volume in particles:
-            a = (self.x0 + x / self.scale) / self.cell - 0.5
-            b = (self.y0 + z / self.scale) / self.cell - 0.5
-            k, l = floor(a), floor(b)
-            weights = {}
-            for u, wx in ((k, 1 - (a - k)), (k + 1, a - k)):
-                for v, wy in ((l, 1 - (b - l)), (l + 1, b - l)):
-                    if (u, v) in valid:
-                        weights[u, v] = wx * wy
-            if not any(weights.values()):
-                continue
+            weights = {key: weight for key, weight in lattice_weights(
+                self.x0 + x / self.scale, self.y0 + z / self.scale, self.cell) if key in valid}
             total = sum(weights.values())
-            for key, weight in weights.items():
-                volumes[key] += volume * weight / total
+            if total > 0:
+                for key, weight in weights.items():
+                    volumes[key] += volume * weight / total
 
         scale = self.scale**3 * self.cell**2
         for (a, b), volume in volumes.items():
@@ -294,3 +307,105 @@ class Patch:
                 else:
                     column.append(hit)
             hit.amount += thickness / snow.base_depth(a, b, hit, self.cell, self.depth, self.seed)
+
+
+class SnowfallPatch:
+    snowfall = True
+    blade_size = 0.0, 0.0
+    start = 0.0, 0.0
+
+    def __init__(self, tree, frame, cursor, radius, cell, depth, slope, existing):
+        self.inverse = frame.inverted()
+        center = self.inverse @ cursor
+        self.cell, self.depth = cell, depth
+        self.seed = existing["seed"] if existing is not None else 1
+        self.radius = min(14 * cell, max(2.2 * cell, radius))
+        self.random = Random(self.seed)
+        i, j = floor(center.x / cell), floor(center.y / cell)
+        reach = ceil(2.55 * self.radius / cell) + 2
+        self.x0, self.y0 = (i - reach - 1) * cell, (j - reach - 1) * cell
+        width = (reach * 2 + 3) * cell
+        self.domain = min(MAX_DOMAIN, width * 0.12 / cell)
+        self.scale = self.domain / width
+
+        old = snow.load_hits(existing) if existing is not None else {}
+        self.support = {}
+        self.heights = {}
+        minimum_normal = cos(slope)
+        top = center.z + self.radius * 2.35
+        low = center.z - self.radius * 2.25
+        world_depth = (top - low) * frame.col[2].length
+        normal_transform = frame.to_3x3().transposed()
+        for b in range(j - reach - 3, j + reach + 5):
+            for a in range(i - reach - 3, i + reach + 5):
+                origin = frame @ Vector(((a + 0.5) * cell, (b + 0.5) * cell, top))
+                location, normal, _, _ = tree.ray_cast(origin, snow.DOWN, world_depth)
+                if location is None or normal.z <= 0.0:
+                    continue
+                z = (self.inverse @ location).z
+                self.heights[a, b] = z
+                if normal.z < minimum_normal:
+                    continue
+                nz = (normal_transform @ normal).normalized()
+                self.support[a, b] = snow.Hit(z, *nz, 0.0)
+                for hit in old.get((a, b), ()):
+                    if hit.visible and abs(hit.z - z) < cell * 0.38:
+                        self.heights[a, b] += min(self.radius * 0.4,
+                                                  snow.base_depth(a, b, hit, cell, depth, self.seed) * hit.amount)
+                        break
+        if not self.support:
+            raise snow.ShakerError("Aim Live Snowfall at an exposed, upward-facing surface")
+        # Empty columns catch no mesh, even if a grain reaches the solver's floor.
+        self.void_height = min(self.heights.values()) - cell * 0.35
+        self.z0 = self.void_height - 0.17 / self.scale
+        self.terrain = terrain_bytes(self.height, self.x0, self.y0, self.z0, self.domain, self.scale)
+        self.volume = cell**2 * depth * 0.35 * self.scale**3
+        self.particles = self.emit(cursor, min(144, max(60, ceil(2.4 * (self.radius / cell)**2))))
+
+    def height(self, x, y):
+        return sum(self.heights.get(key, self.void_height) * weight
+                   for key, weight in lattice_weights(x, y, self.cell))
+
+    def emit(self, cursor, count):
+        if cursor is None or count <= 0:
+            return []
+        center = self.inverse @ cursor
+        pad = self.radius * self.scale
+        cx, cz = (center.x - self.x0) * self.scale, (center.y - self.y0) * self.scale
+        if not (pad <= cx <= self.domain - pad and pad <= cz <= self.domain - pad):
+            return []
+        particles = []
+        rng = self.random
+        for _ in range(min(count, MAX_EMISSION)):
+            angle = rng.uniform(0, tau)
+            distance = self.radius * sqrt(rng.random())
+            x, y = center.x + cos(angle) * distance, center.y + sin(angle) * distance
+            ground = self.height(x, y)
+            high = max(center.z + self.radius * 0.83, ground + self.radius * 0.43)
+            height = (high - self.z0 + self.radius * rng.uniform(0.0, 0.35)) * self.scale
+            height = min(self.domain - 0.15, height)
+            if height > (ground - self.z0) * self.scale + 0.065:
+                particles.append(((x - self.x0) * self.scale, height, (y - self.y0) * self.scale, self.volume))
+        return particles
+
+    def deposits(self, particles):
+        volumes = defaultdict(float)
+        for x, height, y, volume in particles:
+            world_z = self.z0 + height / self.scale
+            xy = self.x0 + x / self.scale, self.y0 + y / self.scale
+            for key, share in lattice_weights(*xy, self.cell):
+                if key not in self.support:
+                    continue
+                above = world_z - self.heights[key]
+                if -self.cell * 0.65 <= above <= max(self.depth * 2.2, self.cell * 2):
+                    volumes[key] += volume * share
+        additions = {}
+        area = self.scale**3 * self.cell**2
+        for (i, j), volume in volumes.items():
+            thickness = volume / area
+            if thickness < min(self.depth * 0.12, self.cell * 0.10):
+                continue
+            hit = self.support[i, j]
+            hit.amount = min(3.2, thickness / snow.base_depth(i, j, hit, self.cell, self.depth, self.seed))
+            additions[i, j] = [hit]
+        return additions

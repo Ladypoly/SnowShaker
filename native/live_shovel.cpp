@@ -16,6 +16,8 @@
 
 namespace {
 constexpr uint32_t resolution = 65;
+constexpr uint32_t snowfallCapacity = 8192;
+constexpr uint32_t maxEmission = 192;
 constexpr float dt = 1.0f / 60.0f;
 constexpr uint32_t finished = 0x80000000u;
 using Defines = std::vector<std::pair<std::string, std::string>>;
@@ -36,7 +38,7 @@ std::vector<uint32_t> loadShader(const std::string& name, const Defines& defines
 template<typename T>
 void read(std::istream& source, T* data, size_t count = 1) {
     if (!source.read(reinterpret_cast<char*>(data), count * sizeof(T)))
-        throw std::runtime_error("Incomplete Live Shovel input");
+        throw std::runtime_error("Incomplete simulation input");
 }
 
 struct Terrain {
@@ -73,24 +75,30 @@ struct Terrain {
 };
 
 struct Input {
+    uint32_t snowfall;
     float domain;
     float bladeWidth;
     float bladeHeight;
     float startX, startZ;
 };
 
+enum Request : uint32_t { STEP, PUSH, SETTLE, EMIT };
+
 struct Command {
-    uint32_t type;
+    uint32_t type, grainCount;
     float x, z;
 };
 
 void run(HeadlessCtx& ctx, std::istream& source) {
-    static_assert(sizeof(glm::vec4) == 16 && sizeof(Input) == 20 && sizeof(Command) == 12);
+    static_assert(sizeof(glm::vec4) == 16 && sizeof(Input) == 24 && sizeof(Command) == 16);
     uint32_t count;
     read(source, &count);
-    if (!count || count > 32768) throw std::runtime_error("Invalid grain count");
     Input input;
     read(source, &input);
+    const bool snowfall = input.snowfall == 1;
+    const uint32_t capacity = snowfall ? snowfallCapacity : count;
+    if (input.snowfall > 1 || count > capacity || count > 32768 || (!snowfall && !count))
+        throw std::runtime_error("Invalid grain count");
     const float domain = input.domain;
     if (!std::isfinite(domain) || domain < 0.8f || domain > 4.601f)
         throw std::runtime_error("Invalid simulation area");
@@ -102,7 +110,7 @@ void run(HeadlessCtx& ctx, std::istream& source) {
     MPMEngine engine;
     engine.domainSize = {domain, domain, domain};
     engine.cellSize = 0.052f;
-    engine.maxParticles = count;
+    engine.maxParticles = capacity;
     engine.numSubsteps = 12;
     engine.flip_ratio = -1.0f;
     engine.init(ctx.device, ctx.allocator, ctx.descriptorPool, ctx.commandPool, ctx.computeQueue, "shaders");
@@ -114,7 +122,9 @@ void run(HeadlessCtx& ctx, std::istream& source) {
     snow.M_friction = 0.40f;
     snow.q_cohesion = 500.0f;
     engine.setMaterials({snow});
-    engine.appendParticles(particles, std::vector<glm::vec4>(count, glm::vec4(0.0f)));
+    const glm::vec4 fallingVelocity(0.0f, -0.65f, 0.0f, 0.0f);
+    if (count)
+        engine.appendParticles(particles, std::vector<glm::vec4>(count, snowfall ? fallingVelocity : glm::vec4(0.0f)));
 
     auto field = terrain.sdf();
     auto fieldIndex = engine.uploadColliderMeshSDF(field);
@@ -124,17 +134,27 @@ void run(HeadlessCtx& ctx, std::istream& source) {
 
     glm::vec2 blade(input.startX, input.startZ);
     int settled = 0;
+    std::vector<glm::vec4> incoming;
     Command request;
     while (std::cin.read(reinterpret_cast<char*>(&request), sizeof(request))) {
-        if (request.type > 2 || !std::isfinite(request.x) || !std::isfinite(request.z))
-            throw std::runtime_error("Invalid shovel command");
+        const bool emit = request.type == EMIT && snowfall;
+        if (request.type > (snowfall ? EMIT : SETTLE) || !std::isfinite(request.x) || !std::isfinite(request.z)
+                || request.grainCount > maxEmission || (request.grainCount && !emit))
+            throw std::runtime_error("Invalid snow simulation command");
+        if (request.grainCount) {
+            incoming.resize(request.grainCount);
+            read(std::cin, incoming.data(), incoming.size());
+            engine.appendParticles(incoming, std::vector<glm::vec4>(incoming.size(), fallingVelocity));
+            count = engine.liveParticleCount();
+            particles.resize(count);
+        }
         glm::vec2 goal = glm::clamp(glm::vec2(request.x, request.z), glm::vec2(0.15f), glm::vec2(domain - 0.15f));
-        const int steps = request.type == 2 ? 3 : 2;
-        for (int step = 0; step < steps; ++step) {
+        const int steps = request.type == SETTLE ? (snowfall ? 6 : 3) : 2;
+        for (int step = 0; count && step < steps; ++step) {
             glm::vec2 motion = goal - blade;
             float distance = glm::length(motion);
             ColliderSet colliders = floor;
-            if (request.type != 0 && distance > 0.005f) {
+            if (!snowfall && request.type != STEP && distance > 0.005f) {
                 glm::vec2 direction = motion / distance;
                 glm::vec2 change = direction * std::min(distance, 0.021f);
                 float previous = terrain.at(blade.x, blade.y);
@@ -146,7 +166,7 @@ void run(HeadlessCtx& ctx, std::istream& source) {
                     {0.037f, input.bladeHeight, input.bladeWidth}, 0.0f, 0.45f,
                     {change.x / dt, std::clamp((ground - previous) / dt, -2.0f, 2.0f), change.y / dt}, rotation);
                 settled = 0;
-            } else if (request.type == 2) {
+            } else if (request.type == SETTLE) {
                 ++settled;
             }
             engine.setColliders(colliders);
@@ -154,14 +174,16 @@ void run(HeadlessCtx& ctx, std::istream& source) {
             engine.step(command, dt);
             ctx.submitCmd(command);
         }
-        ctx.readBuffer(engine.getPositionBuffer(), 0, particles.data(), count * sizeof(glm::vec4));
+        if (count) ctx.readBuffer(engine.getPositionBuffer(), 0, particles.data(), count * sizeof(glm::vec4));
         for (const auto& p : particles) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(p.w))
                 throw std::runtime_error("Snow simulation became unstable");
         }
-        uint32_t header = settled >= 12 ? count | finished : count;
+        uint32_t header = settled >= (snowfall ? 54 : 12) || (request.type == SETTLE && !count)
+            ? count | finished : count;
         std::cout.write(reinterpret_cast<const char*>(&header), sizeof(header));
-        std::cout.write(reinterpret_cast<const char*>(particles.data()), count * sizeof(glm::vec4)).flush();
+        if (count) std::cout.write(reinterpret_cast<const char*>(particles.data()), count * sizeof(glm::vec4));
+        std::cout.flush();
         if (header & finished) break;
     }
     engine.cleanup();
@@ -177,7 +199,7 @@ std::vector<uint32_t> DefineShaderCompiler::compile(const std::string& name, con
 std::vector<uint32_t> ForceShaderCompiler::compile(const std::vector<std::shared_ptr<Force>>& forces,
                                                   const std::string& name, const Defines& defines) {
     if (!forces.empty() || name != "mpm_grid_update.comp")
-        throw std::runtime_error("Live Shovel uses a fixed gravity shader");
+        throw std::runtime_error("Snow Shaker uses a fixed gravity shader");
     return loadShader(name, defines);
 }
 
@@ -188,12 +210,12 @@ int wmain(int argc, wchar_t** argv) {
     HeadlessCtx ctx;
     try {
         std::ifstream input(std::filesystem::path(argv[1]), std::ios::binary);
-        if (!input) throw std::runtime_error("Could not open Live Shovel input");
+        if (!input) throw std::runtime_error("Could not open snow simulation input");
         ctx.init();
         run(ctx, input);
         ctx.cleanup();
     } catch (const std::exception& error) {
-        std::cerr << "Live Shovel: " << error.what() << '\n';
+        std::cerr << "Nebula: " << error.what() << '\n';
         return 1;
     }
 }

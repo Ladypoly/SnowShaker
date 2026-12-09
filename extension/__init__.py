@@ -353,22 +353,14 @@ class SnowBrush:
         return {'PASS_THROUGH'}
 
 
-class SNOWSHAKER_OT_brush_snow(SnowBrush, bpy.types.Operator):
-    bl_idname = "snow_shaker.brush_snow"
-    bl_label = "Brush Snow"
-    bl_description = "Drag or hold to sprinkle snow. Release to mesh it into the selected snow preview"
-    bl_options = {'UNDO'}
+class SnowfallBrush(SnowBrush):
     target = "a scene surface"
 
     def prepare(self, context):
         self._tree, _ = snow.scene_geometry(context, False)
         self._matrix = self._inverse = Matrix.Identity(4)
 
-    def invoke(self, context, event):
-        self._handler = self._timer = None
-        return super().invoke(context, event)
-
-    def start_stroke(self, context):
+    def setup_landing(self, context):
         self._cell = max(self._radius / 7.0, 0.0001)
         self._depth = self._cell * 0.9
         self._merge_target = None
@@ -390,6 +382,45 @@ class SNOWSHAKER_OT_brush_snow(SnowBrush, bpy.types.Operator):
                 self._depth = target[snow.PREVIEW]["depth"]
                 grid_radius /= max(x.length, y.length)
                 self._separate = False
+        return grid_radius
+
+    def commit_deposits(self, context, additions):
+        if not additions:
+            raise snow.ShakerError("No snow landed. Aim at an upward-facing surface")
+        obj = self._merge_target
+        if obj is None:
+            preview_from_hits(context, additions, self._cell, self._depth, 1)
+            if self._separate:
+                self.report({'INFO'}, "Started a new preview because the selected snow grid is tilted or scaled flat")
+            return
+        if not is_preview(obj) or obj.matrix_world != self._landing_frame:
+            raise snow.ShakerError("The selected snow preview changed during the stroke. Try again")
+        state = obj[snow.PREVIEW]
+        cell, depth, seed = state["cell"], state["depth"], state["seed"]
+        min_patch, coverage = state.get("min_patch", snow.DEFAULT_MIN_PATCH), state.get("coverage", 1.0)
+        hits = snow.load_hits(state)
+        if not snow.merge_hits(hits, additions, cell):
+            self.report({'INFO'}, "Snow has reached its depth limit here")
+            return
+        mesh = new_mesh(hits, cell, depth, seed, min_patch, coverage)
+        replace_preview_mesh(obj, mesh, snow.store_hits(hits, cell, depth, seed, min_patch, coverage))
+        select_preview(context, obj)
+        if mesh is None:
+            self.report({'INFO'}, "Snow was added to the preview. Use Adjust Snow to reveal more deposits")
+
+
+class SNOWSHAKER_OT_brush_snow(SnowfallBrush, bpy.types.Operator):
+    bl_idname = "snow_shaker.brush_snow"
+    bl_label = "Brush Snow"
+    bl_description = "Drag or hold to sprinkle snow. Release to mesh it into the selected snow preview"
+    bl_options = {'UNDO'}
+
+    def invoke(self, context, event):
+        self._handler = self._timer = None
+        return super().invoke(context, event)
+
+    def start_stroke(self, context):
+        grid_radius = self.setup_landing(context)
         height = min(4.0, self._radius * 1.65)
         self._simulation = Snowfall(self._tree, self._cell, self._radius, height, 1.0, SNOW_SLOPE, 1,
                                     landing_frame=self._landing_frame if self._merge_target else None)
@@ -459,29 +490,7 @@ class SNOWSHAKER_OT_brush_snow(SnowBrush, bpy.types.Operator):
 
     def finish(self, context):
         self._simulation.settle()
-        additions = self._simulation.hits
-        if not additions:
-            raise snow.ShakerError("No snow landed. Aim at an upward-facing surface")
-        obj = self._merge_target
-        if obj is None:
-            preview_from_hits(context, additions, self._cell, self._depth, 1)
-            if self._separate:
-                self.report({'INFO'}, "Started a new preview because the selected snow grid is tilted or scaled flat")
-            return
-        if not is_preview(obj) or obj.matrix_world != self._landing_frame:
-            raise snow.ShakerError("The selected snow preview changed during the stroke. Try again")
-        state = obj[snow.PREVIEW]
-        cell, depth, seed = state["cell"], state["depth"], state["seed"]
-        min_patch, coverage = state.get("min_patch", snow.DEFAULT_MIN_PATCH), state.get("coverage", 1.0)
-        hits = snow.load_hits(state)
-        if not snow.merge_hits(hits, additions, cell):
-            self.report({'INFO'}, "Snow has reached its depth limit here")
-            return
-        mesh = new_mesh(hits, cell, depth, seed, min_patch, coverage)
-        replace_preview_mesh(obj, mesh, snow.store_hits(hits, cell, depth, seed, min_patch, coverage))
-        select_preview(context, obj)
-        if mesh is None:
-            self.report({'INFO'}, "Snow was added to the preview. Use Adjust Snow to reveal more deposits")
+        self.commit_deposits(context, self._simulation.hits)
 
 
 class ShovelBrush(SnowBrush):
@@ -601,50 +610,30 @@ def stop_live_strokes(_=None):
         stroke.cancel(bpy.context)
 
 
-class SNOWSHAKER_OT_live_shovel(ShovelBrush, bpy.types.Operator):
-    bl_idname = "snow_shaker.live_shovel"
-    bl_label = "Live Shovel"
-    bl_description = "Push a local patch of snow with Nebula and release to rebuild the Snow Preview"
-    bl_options = {'UNDO'}
-
+class LiveBrush(SnowBrush):
     @classmethod
     def poll(cls, context):
         if not live.available():
-            cls.poll_message_set("Live Shovel requires the Windows x64 build and a Vulkan 1.2 GPU")
+            cls.poll_message_set("Live simulation requires the Windows x64 build and a Vulkan 1.2 GPU")
             return False
         return super().poll(context)
 
     def invoke(self, context, event):
         self._worker = self._handler = self._timer = None
-        self._original = self._draft = self._grain_sprites = None
+        self._grain_sprites = None
         self._ending = self._closed = self._moved = False
         return super().invoke(context, event)
 
-    def start_stroke(self, context):
-        obj = self._object
-        record = obj[snow.PREVIEW]
-        self._stored_depth = record["depth"]
-        modifier = obj.modifiers.get(snow.SMOOTH)
-        depth = surface.modifier_input(modifier, "Snow Depth").value if surface.is_surface(modifier) else self._stored_depth
-        with wait_cursor(context.window):
-            self._patch = live.Patch(context, obj, self._cursor, self._radius, depth)
-            self._worker = live.Worker(self._patch)
-        self._world_matrix = np.asarray(self._matrix, dtype=np.float32)
-        scale = max(col.length for col in self._matrix.col[:2])
+    def start_worker(self, context, frame):
+        self._worker = live.Worker(self._patch)
+        self._world_matrix = np.asarray(frame, dtype=np.float32)
+        scale = max(col.length for col in frame.col[:2])
         self._sprite_size = self._cell * scale * 0.40
-        self._goal = self._patch.start
         self._positions = []
         self._manager = context.window_manager
         self._handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_grains, (), 'WINDOW', 'POST_VIEW')
         self._timer = self._manager.event_timer_add(1 / 45, window=context.window)
         LIVE_STROKES.add(self)
-
-    def paint(self):
-        if self._cursor is not None:
-            target = self._patch.target(self._cursor)
-            if self._moved or sum((x - y)**2 for x, y in zip(target, self._patch.start)) > 0.018**2:
-                self._moved = True
-                self._goal = target
 
     def release(self, context):
         if not self._moved:
@@ -659,7 +648,7 @@ class SNOWSHAKER_OT_live_shovel(ShovelBrush, bpy.types.Operator):
             return {'CANCELLED', 'PASS_THROUGH'}
         mode = interaction.active_mode(context)
         if (context.area != self._area or context.mode != 'OBJECT'
-                or (mode is not None and mode.mode != 'LIVE_SHOVEL')):
+                or (mode is not None and mode.mode != self.brush_mode)):
             self.cancel(context)
             return {'CANCELLED', 'PASS_THROUGH'}
         if event.type == 'TIMER' and self._timer is not None:
@@ -672,10 +661,10 @@ class SNOWSHAKER_OT_live_shovel(ShovelBrush, bpy.types.Operator):
                     final, self._positions = frame
                     if final:
                         return self.apply_stroke(context)
-                    if self._moved:
+                    if self._moved and self._positions:
                         self.preview_grains()
                 if self._moved and not self._worker.pending:
-                    self._worker.send(2 if self._ending else 1, self._goal)
+                    self.step_worker()
             except (OSError, RuntimeError, snow.ShakerError) as error:
                 self.report({'WARNING'}, str(error))
                 self.cancel(context)
@@ -684,6 +673,60 @@ class SNOWSHAKER_OT_live_shovel(ShovelBrush, bpy.types.Operator):
         if self._ending and event.type not in interaction.CANCEL_KEYS:
             return {'PASS_THROUGH'} if event.type == 'TIMER' else {'RUNNING_MODAL'}
         return super().modal(context, event)
+
+    def world_grains(self, positions):
+        patch = self._patch
+        grains = positions[:, (0, 2, 1, 3)]
+        local = grains[:, :3] / patch.scale + np.asarray((patch.x0, patch.y0, patch.z0), dtype=np.float32)
+        grains[:, :3] = local @ self._world_matrix[:3, :3].T + self._world_matrix[:3, 3]
+        return grains
+
+    def cancel(self, context):
+        if self._closed:
+            return
+        self._closed = True
+        LIVE_STROKES.discard(self)
+        if self._timer is not None:
+            self._manager.event_timer_remove(self._timer)
+        if self._handler is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(self._handler, 'WINDOW')
+        self._grain_sprites = None
+        if self._worker is not None:
+            self._worker.close()
+        super().cancel(context)
+
+
+class SNOWSHAKER_OT_live_shovel(LiveBrush, ShovelBrush, bpy.types.Operator):
+    bl_idname = "snow_shaker.live_shovel"
+    bl_label = "Live Shovel"
+    bl_description = "Push a local patch of snow with Nebula and release to rebuild the Snow Preview"
+    bl_options = {'UNDO'}
+    brush_mode = 'LIVE_SHOVEL'
+
+    def invoke(self, context, event):
+        self._original = self._draft = None
+        return super().invoke(context, event)
+
+    def start_stroke(self, context):
+        obj = self._object
+        record = obj[snow.PREVIEW]
+        self._stored_depth = record["depth"]
+        modifier = obj.modifiers.get(snow.SMOOTH)
+        depth = surface.modifier_input(modifier, "Snow Depth").value if surface.is_surface(modifier) else self._stored_depth
+        with wait_cursor(context.window):
+            self._patch = live.Patch(context, obj, self._cursor, self._radius, depth)
+            self.start_worker(context, self._matrix)
+        self._goal = self._patch.start
+
+    def paint(self):
+        if self._cursor is not None:
+            target = self._patch.target(self._cursor)
+            if self._moved or sum((x - y)**2 for x, y in zip(target, self._patch.start)) > 0.018**2:
+                self._moved = True
+                self._goal = target
+
+    def step_worker(self):
+        self._worker.send(live.SETTLE if self._ending else live.PUSH, self._goal)
 
     def preview_grains(self):
         if self._draft is None:
@@ -696,10 +739,7 @@ class SNOWSHAKER_OT_live_shovel(ShovelBrush, bpy.types.Operator):
             for material in original.materials:
                 self._draft.materials.append(material)
             self._object.data = self._draft
-        patch = self._patch
-        grains = np.asarray(self._positions, dtype=np.float32)[:, (0, 2, 1, 3)]
-        local = grains[:, :3] / patch.scale + np.asarray((patch.x0, patch.y0, patch.z0), dtype=np.float32)
-        grains[:, :3] = local @ self._world_matrix[:3, :3].T + self._world_matrix[:3, 3]
+        grains = self.world_grains(np.asarray(self._positions, dtype=np.float32))
         self._grain_sprites = billboards.upload(grains)
         self._area.tag_redraw()
 
@@ -716,18 +756,7 @@ class SNOWSHAKER_OT_live_shovel(ShovelBrush, bpy.types.Operator):
             self._draft = self._original = None
 
     def cancel(self, context):
-        if self._closed:
-            return
-        self._closed = True
-        LIVE_STROKES.discard(self)
         self.restore()
-        if self._timer is not None:
-            self._manager.event_timer_remove(self._timer)
-        if self._handler is not None:
-            bpy.types.SpaceView3D.draw_handler_remove(self._handler, 'WINDOW')
-        self._grain_sprites = None
-        if self._worker is not None:
-            self._worker.close()
         super().cancel(context)
 
     def finish(self, context):
@@ -740,6 +769,65 @@ class SNOWSHAKER_OT_live_shovel(ShovelBrush, bpy.types.Operator):
             raise snow.ShakerError("The live stroke left too little snow to form a mesh")
         replace_preview_mesh(self._object, mesh, snow.store_hits(*args))
         self.report({'INFO'}, "Live Shovel rebuilt the Snow Preview")
+
+
+class SNOWSHAKER_OT_live_snowfall(LiveBrush, SnowfallBrush, bpy.types.Operator):
+    bl_idname = "snow_shaker.live_snowfall"
+    bl_label = "Live Snowfall"
+    bl_description = "Let Nebula drop and settle snow on nearby exposed surfaces, then release to build the mesh"
+    bl_options = {'UNDO'}
+    brush_mode = 'LIVE_SNOW'
+
+    def start_stroke(self, context):
+        radius = self.setup_landing(context)
+        depth, existing = self._depth, None
+        if self._merge_target is not None:
+            existing = self._merge_target[snow.PREVIEW]
+            modifier = self._merge_target.modifiers.get(snow.SMOOTH)
+            if surface.is_surface(modifier):
+                depth = max(0.00005, surface.modifier_input(modifier, "Snow Depth").value)
+        self._falling_sprites = None
+        with wait_cursor(context.window):
+            self._patch = live.SnowfallPatch(self._tree, self._landing_frame, self._cursor, radius,
+                                            self._cell, depth, SNOW_SLOPE, existing)
+            self._field = np.frombuffer(self._patch.terrain, dtype='<f4').reshape(live.RESOLUTION, live.RESOLUTION)
+            self._emit_count = min(72, max(12, int(0.39 * (self._patch.radius / self._cell)**2)))
+            self.start_worker(context, self._landing_frame)
+        self._moved = True
+
+    def paint(self):
+        """The simulation timer emits at the current brush position."""
+
+    def step_worker(self):
+        if self._ending:
+            self._worker.send(live.SETTLE)
+            return
+        count = min(self._emit_count, self._worker.capacity - self._worker.count)
+        particles = self._patch.emit(self._cursor, count)
+        self._worker.send(live.EMIT if particles else live.STEP, particles=particles)
+
+    def preview_grains(self):
+        points = np.asarray(self._positions, dtype=np.float32)
+        indices = np.rint(points[:, (0, 2)] * ((live.RESOLUTION - 3) / self._patch.domain) + 1)
+        i, j = np.clip(indices.astype(np.int32), 0, live.RESOLUTION - 1).T
+        falling = points[:, 1] > self._field[j, i] + 0.12
+        grains = self.world_grains(points)
+        grains[:, 3] = np.arange(len(points), dtype=np.float32) * 0.618034 % 1.0
+        self._grain_sprites = billboards.upload(grains[~falling])
+        self._falling_sprites = billboards.upload(grains[falling])
+        self._area.tag_redraw()
+
+    def draw_grains(self):
+        if bpy.context.area == self._area:
+            billboards.draw(self._view, (self._grain_sprites, billboards.GRAINS, self._sprite_size),
+                            (self._falling_sprites, billboards.FALLING, self._radius * 0.053))
+
+    def finish(self, context):
+        self.commit_deposits(context, self._patch.deposits(self._positions))
+
+    def cancel(self, context):
+        self._falling_sprites = None
+        super().cancel(context)
 
 
 class SNOWSHAKER_OT_adjust_preview(bpy.types.Operator):
@@ -948,6 +1036,7 @@ CLASSES = (
     SnowShakerSettings,
     SNOWSHAKER_OT_shake_scene,
     SNOWSHAKER_OT_brush_snow,
+    SNOWSHAKER_OT_live_snowfall,
     SNOWSHAKER_OT_shovel_snow,
     SNOWSHAKER_OT_live_shovel,
     SNOWSHAKER_OT_adjust_preview,

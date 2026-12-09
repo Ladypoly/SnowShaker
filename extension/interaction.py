@@ -9,10 +9,12 @@ from gpu_extras.presets import draw_circle_2d
 
 BRUSHES = (
     ('SNOW', "Brush Snow", 'BRUSH_DATA', (0.76, 0.91, 1.0, 1.0)),
+    ('LIVE_SNOW', "Live Snowfall", 'FORCE_TURBULENCE', (0.55, 0.89, 1.0, 1.0)),
     ('SHOVEL', "Shovel Snow", 'MOD_DISPLACE', (1.0, 0.65, 0.34, 1.0)),
     ('LIVE_SHOVEL', "Live Shovel", 'FORCE_VORTEX', (0.50, 0.96, 0.81, 1.0)),
 )
-OPERATORS = {'SNOW': "brush_snow", 'SHOVEL': "shovel_snow", 'LIVE_SHOVEL': "live_shovel"}
+OPERATORS = {'SNOW': "brush_snow", 'LIVE_SNOW': "live_snowfall",
+             'SHOVEL': "shovel_snow", 'LIVE_SHOVEL': "live_shovel"}
 CONFIRM_KEYS = {'RET', 'NUMPAD_ENTER'}
 CANCEL_KEYS = {'ESC', 'RIGHTMOUSE'}
 EXIT_KEYS = CONFIRM_KEYS | CANCEL_KEYS
@@ -55,7 +57,9 @@ class SNOWSHAKER_OT_toggle_brush(bpy.types.Operator):
             current.stop()
             return {'FINISHED'}
         if self.mode != 'SNOW' and not getattr(bpy.ops.snow_shaker, OPERATORS[self.mode]).poll():
-            self.report({'WARNING'}, "Select a snow preview to shovel")
+            message = ("Live Snowfall requires the Windows x64 build and a Vulkan 1.2 GPU"
+                       if self.mode == 'LIVE_SNOW' else "Select a snow preview to shovel")
+            self.report({'WARNING'}, message)
             return {'CANCELLED'}
         if current is not None:
             if current.area == context.area:

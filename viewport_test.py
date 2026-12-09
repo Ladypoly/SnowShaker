@@ -6,7 +6,8 @@ import traceback
 import addon_utils
 import bpy
 from bl_ui.space_toolsystem_common import ToolSelectPanelHelper
-from mathutils import Quaternion
+from bpy_extras import view3d_utils
+from mathutils import Quaternion, Vector
 
 
 def check_viewport():
@@ -188,6 +189,76 @@ def check_viewport():
     assert window.view_layer.objects.active == preview
 
     if addon.live.available():
+        preview.hide_set(True)
+        settings.brush_radius = 72
+        location = view3d_utils.region_2d_to_location_3d(region, view, (x - region.x, y - region.y), Vector())
+        edge = view3d_utils.region_2d_to_location_3d(
+            region, view, (x - region.x + settings.brush_radius, y - region.y), Vector())
+        radius = (edge - location).length
+        px, py = location.x, location.y
+        roof_height = radius * 0.61
+        roof = bpy.data.objects.new("Snowfall Test Roof", bpy.data.meshes.new("Snowfall Test Roof"))
+        bpy.context.scene.collection.objects.link(roof)
+        roof.data.from_pydata([(px - radius * 1.5, py - radius, roof_height), (px, py - radius, roof_height),
+                               (px, py + radius, roof_height), (px - radius * 1.5, py + radius, roof_height)],
+                              [], [(0, 1, 2, 3)])
+        window.view_layer.objects.active = plane
+        initial_count = snow_count()
+        yield
+
+        toggle('LIVE_SNOW')
+        drag()
+        for _ in range(28):
+            stroke = next(iter(addon.LIVE_STROKES), None)
+            if stroke is not None and stroke._falling_sprites and stroke._grain_sprites:
+                break
+            yield
+        assert stroke is not None and stroke._falling_sprites and stroke._grain_sprites
+        assert len(stroke._positions) > len(stroke._patch.particles), "Nebula did not emit additional flakes"
+        assert snow_count() == initial_count, "Live Snowfall built a mesh before release"
+        press('RIGHTMOUSE')
+        yield
+        assert not addon.LIVE_STROKES and snow_count() == initial_count
+        check_mode(None)
+        release()
+        yield
+
+        toggle('LIVE_SNOW')
+        drag()
+        for _ in range(8):
+            yield
+        release()
+        for _ in range(36):
+            if not addon.LIVE_STROKES:
+                break
+            yield
+        live_preview = window.view_layer.objects.active
+        assert not addon.LIVE_STROKES and addon.is_preview(live_preview)
+        assert snow_count() == initial_count + 1 and len(live_preview.data.polygons) > 24
+        landings = addon.snow.load_hits(live_preview[addon.snow.PREVIEW])
+        heights = [hit.z for column in landings.values() for hit in column if hit.visible]
+        assert min(heights) < roof_height * 0.1 and max(heights) > roof_height * 0.9, heights
+
+        old = live_preview.data
+        drag(offset=33)
+        for _ in range(6):
+            yield
+        press('RET', 33)
+        for _ in range(36):
+            if not addon.LIVE_STROKES:
+                break
+            yield
+        check_mode(None)
+        assert live_preview.data != old and snow_count() == initial_count + 1
+        release(offset=33)
+        yield
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            assert bpy.ops.snow_shaker.bake_snow() == {'FINISHED'}
+        assert live_preview.data.uv_layers.active
+        print("PASS: Nebula snowfall emission, roof and ground landings, cancel, merge, and UV bake", flush=True)
+        live_preview.hide_set(True)
+        roof.hide_set(True)
+
         # A fresh sloping sheet makes it possible to measure the shovel's displacement.
         source = bpy.data.objects.new("Slope Test", bpy.data.meshes.new("Slope Test"))
         bpy.context.scene.collection.objects.link(source)
